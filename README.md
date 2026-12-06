@@ -36,7 +36,7 @@ MIDI of Time does not play any audio of its own. It sends controller input to th
 
 ## Compatibility
 
-**MIDI of Time has been developed and tested with Fritchii only.** The one verified configuration:
+**The current public release (v0.1.1-alpha) has been verified with Fritchii.** The verified configurations:
 
 | | |
 |---|---|
@@ -44,7 +44,7 @@ MIDI of Time does not play any audio of its own. It sends controller input to th
 | **Required feature** | Its **NX2 debug server**, switched on by starting the emulator with `EDEN_NX2_DEBUG_SERVER=127.0.0.1:6545` (**Start game** in MIDI of Time does this for you) |
 | **Game** | *The Legend of Zelda: Ocarina of Time* remake (your own legally obtained copy) |
 | **In-game setting** | Ocarina controls: **Classic** |
-| **Frame-rate mode** | 30 FPS mode. 60 FPS mode is detected automatically, but that is untested. |
+| **Frame-rate mode** | 30 FPS verified on v5.8.4; 60 FPS verified on v6.1. |
 | **Controller** | Connected as **Player 1** (you don't touch it while Link plays) |
 | **OS** | Windows 10 / 11, 64-bit |
 
@@ -54,6 +54,16 @@ The app checks the emulator every few seconds and shows one of these:
 - **Incompatible emulator**: for example, current zortos293 builds have the debug server but not the input command MIDI of Time needs
 
 See **[COMPATIBILITY.md](COMPATIBILITY.md)** for the full Verified / Untested / Incompatible report.
+
+## Development update — December 6, 2026
+
+The next development build is being tested with Longshot v4.0.0. The developer has successfully played multiple MIDI files through the in-game Ocarina on this build. Formal compatibility and regression testing are still pending.
+
+A separate MIDI Index Viewer is also being developed for browsing large MIDI collections, with ranked search, sortable columns, filters and the ability to send a selected song directly to MIDI of Time without automatically starting playback.
+
+These changes are **not included in the current public alpha download or the source on this branch**. The existing Fritchii release remains available while the new build is prepared.
+
+[Watch an earlier demonstration](https://youtu.be/brJVS637Zf4) (recorded before the recent changes).
 
 ## Quick start
 
