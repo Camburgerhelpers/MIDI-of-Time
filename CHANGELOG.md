@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0-alpha — Longshot prerelease
+
+- Longshot control bridge, frame-timed playback and a Longshot-specific tuning and breath profile.
+- Setup checks for the frame-rate cap, Ocarina layout and note bindings, plus a distinct status for bridge access denial.
+- Load a MIDI via `--open-midi` without autoplay. An existing instance accepts the request and asks before replacing a playing or paused song.
+- Portable Windows x64 build. Previous Fritchii releases remain available.
+
 ## 0.1.1-alpha — Fritchii v6 and 60 FPS
 
 - **Fritchii v6.1 verified** (60 FPS mode): tempo, fast passages, held notes and the D-pad kill switch tested in game.

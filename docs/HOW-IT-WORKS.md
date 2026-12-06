@@ -1,6 +1,10 @@
 # How MIDI of Time works
 
-## The connection
+## The Longshot connection
+
+Longshot's control bridge listens on the local Windows named pipe `\\.\pipe\midioftime` after the game starts with `HOS_CONTROL=midioftime`. MIDI of Time sends sequences of up to 240 steps, with the start frame and duration specified for each step. At 60 FPS the Longshot profile plans breaths about every 5.6 seconds, with an eight-frame release. The model uses Longshot's nearly linear stick response.
+
+## Historical Fritchii connection
 
 Compatible emulator builds include the **NX2 debug server**. When the emulator is started with `EDEN_NX2_DEBUG_SERVER=127.0.0.1:6545`, it listens on your own PC (localhost only) for one-line JSON requests.
 

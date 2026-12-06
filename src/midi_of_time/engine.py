@@ -29,6 +29,30 @@ NAMES = 'C C# D Eb E F F# G Ab A Bb B'.split()
 # Stick y -> pitch change in cents (mean of A5 and F5 sweeps, 2026-11-14).
 CAL_Y = [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
 CAL_C = [-202, -154, -100, -50, 0, 46, 88, 143, 192]
+# Per-game instrument profiles. Measured with OBS: Fritchii 2026-11-14/15 (30 FPS), Longshot v4.0.0 2026-12-06 (60 FPS).
+#   cal_c:    stick y (CAL_Y points) -> cents. Longshot's stick is linear: -200.5/-100.2/0/+100.0/+198.6 at y -1/-.5/0/+.5/+1.
+#   breath_s: longest planned stretch of sound without a breath. The sound dies after 6.78 s (Fritchii) and
+#             6.05 s (Longshot, both from a full breath and after a 0.5 s rest); both keep the same ~7 % margin.
+#   Breath refills (both, measured): a release of 4 frames at 30 FPS / 8 at 60 FPS (~133 ms) works; Longshot ignores
+#   2 and 4 frames at 60 FPS. The engine already scales BREATH_REST with the frame rate (4 -> 8 at 60 FPS).
+INSTRUMENTS = {
+    'fritchii': {'cal_c': list(CAL_C), 'breath_s': 189 / 30.0},
+    'longshot': {'cal_c': [-200, -150, -100, -50, 0, 50, 100, 150, 199], 'breath_s': 5.6},
+}
+INSTRUMENT = 'fritchii'
+BREATH_S = INSTRUMENTS['fritchii']['breath_s']
+
+
+def set_instrument(name):
+    """Switch the stick table and breath limit to a game's measured profile. Returns True when it changed."""
+    global INSTRUMENT, BREATH_S
+    prof = INSTRUMENTS.get(name)
+    if not prof or name == INSTRUMENT:
+        return False
+    CAL_C[:] = prof['cal_c']
+    BREATH_S = prof['breath_s']
+    INSTRUMENT = name
+    return True
 # Base buttons (Nintendo debug names): nominal MIDI note, measured offset in cents.
 BASES = [('R', 74, 23), ('B', 77, 9), ('A', 81, 28), ('Y', 83, 24), ('X', 86, 24)]
 MODS = [((), 0), (('L',), 100), (('ZL',), -100)]
@@ -381,7 +405,7 @@ def build_steps(notes, fps, a, bend, mod, t_of_frame):
     st = {'dropped': 0, 'slurs': 0, 'breaths': 0, 'split': 0}
     k30 = fps / 30.0                     # timing constants were measured at 30 FPS; scale them to the game's rate
     GAP_DIFF, GAP_SAME = max(1, round(1 * k30)), max(2, round(2 * k30))
-    BREATH, MIN_SLUR = int(189 * k30), max(2, round(2 * k30))
+    BREATH, MIN_SLUR = round(BREATH_S * fps), max(2, round(2 * k30))
     tuned = a.tune == 'tuned'
     ref = TUNE_REF if tuned else 0
 

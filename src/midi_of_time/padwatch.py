@@ -76,8 +76,9 @@ class Watch:
                     self.done.set()
                     try:
                         self.on_trip(what)
-                    finally:
-                        return
+                    except Exception:       # noqa: BLE001 - a failing callback must not crash the watcher thread
+                        pass
+                    return                  # (was 'return' inside 'finally': a SyntaxWarning since Python 3.14)
             time.sleep(POLL_S)
 
     def stop(self):

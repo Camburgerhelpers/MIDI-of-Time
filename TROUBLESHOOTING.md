@@ -1,5 +1,16 @@
 # Troubleshooting
 
+## Longshot v0.2.0-alpha
+
+- **Game not running.** Start the game through Longshot after adding `HOS_CONTROL=midioftime` to the active profile's `longshot_env.txt`. Restart the game after changing that file.
+- **Longshot bridge access denied.** Run both programs under the same Windows account and privilege level.
+- **Connected: Longshot v4.0.0 (untested).** The bridge is answering. Take out the Ocarina before pressing Play.
+- **Connected … fix setup.** Follow the setting shown in the app and check the [setup instructions](README.md#compatibility-and-quick-start). The game’s own Ocarina controls must also be Classic.
+- **Start emulator appears.** Start Longshot separately. That button belongs to the earlier Fritchii workflow.
+- **Playback or controller issues.** Use the general checks below. The Longshot profile schedules short breaths about every 5.6 seconds.
+
+## Historical Fritchii notes and general troubleshooting
+
 The status in the top right of the window tells you where you are:
 
 | Status | Meaning | What to do |

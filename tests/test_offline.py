@@ -196,5 +196,147 @@ for _fps in (30, 60):
     check(f'breathing: fast slur run at {_fps} FPS never runs out of breath', _worst <= _lim, f'{_worst} > {_lim} frames')
     check(f'breathing: fast slur run at {_fps} FPS keeps song timing', sum(_s['frames'] for _s in _steps) == _total and all(_s['frames'] > 0 for _s in _steps))
 
+# 13. Longshot control bridge backend (offline, fake pipe answering as Longshot v4.0.0's host/control.c does)
+from midi_of_time import backends as B
+
+_bs, _tot = B.to_bridge_steps([{'buttons': ['A'], 'left_stick': [0, 0.5], 'frames': 10},
+                               {'buttons': [], 'left_stick': [0, 0], 'frames': 2},
+                               {'buttons': ['B', 'ZL'], 'left_stick': [0, -0.25], 'frames': 7}])
+check('bridge steps: every step kept (rests as centred sticks), at counts from the start',
+      _tot == 19 and [(x['at'], x['frames'], x.get('buttons')) for x in _bs] == [(0, 10, ['A']), (10, 2, None), (12, 7, ['B', 'ZL'])], _bs)
+check('bridge steps: a rest presses nothing and centres the stick', 'buttons' not in _bs[1] and _bs[1]['lx'] == 0 and _bs[1]['ly'] == 0)
+check('bridge steps: stick y kept as -1..1', _bs[0]['ly'] == 0.5 and _bs[2]['ly'] == -0.25)
+_tail, _tt = B.to_bridge_steps([{'buttons': ['A'], 'left_stick': [0, 0], 'frames': 5}, {'buttons': [], 'left_stick': [0, 0], 'frames': 30}])
+check('bridge steps: a trailing rest is part of the sequence (chunk timing)', max(x['at'] + x['frames'] for x in _tail) == _tt == 35)
+check('bridge steps: back-to-back notes abut (slur, no gap)',
+      [x['at'] for x in B.to_bridge_steps([{'buttons': ['A'], 'left_stick': [0, 0], 'frames': 5},
+                                          {'buttons': ['A'], 'left_stick': [0, .3], 'frames': 5}])[0]] == [0, 5])
+_bs60, _ = B.to_bridge_steps(s60)
+check('bridge steps: demo at 60 FPS only uses names the bridge knows',
+      all(set(x.get('buttons', [])) <= {'A', 'B', 'X', 'Y', 'L', 'R', 'ZL', 'ZR'} for x in _bs60))
+
+class _FakePipe:
+    """Answers status and sequence like the bridge; records what was sent."""
+    sent = []
+    def __init__(self, state='play', fps=59.9, version='v4.0.0', fail=None):
+        self.out, self.closed, self.state, self.fps, self.version, self.fail = [], False, state, fps, version, fail
+    def write_line(self, obj):
+        _FakePipe.sent.append(obj)
+        if obj['cmd'] == 'status':
+            self.out.append({'id': obj['id'], 'ok': True, 'frame': 5000, 'protocol': 1, 'fps': self.fps,
+                             'state': self.state, 'version': self.version})
+        elif obj['cmd'] == 'sequence':
+            if self.fail:
+                self.out.append({'id': obj['id'], 'ok': False, 'frame': 5001, 'error': self.fail, 'message': 'x'})
+            else:
+                n = max(x['at'] + x['frames'] for x in obj['steps'])
+                self.out.append({'event': 'present', 'frame': 5002})            # an event line must be skipped
+                self.out.append({'id': obj['id'], 'ok': True, 'frame': 5001 + n, 'start': 5001, 'end': 5001 + n})
+        elif obj['cmd'] == 'release':
+            self.out.append({'id': obj['id'], 'ok': True, 'frame': 5000, 'released': 0, 'all': False})
+    def read_line(self, timeout):
+        return None if self.closed or not self.out else self.out.pop(0)
+    def close(self):
+        self.closed = True
+
+_lb = B.LongshotBridge(opener=lambda t: _FakePipe())
+_info = _lb.probe()
+check('longshot probe: usable, untested until verified', _info.usable and _info.state == 'untested' and _info.emulator == 'Longshot'
+      and _info.version == '4.0.0', vars(_info))
+_lb_menu = B.LongshotBridge(opener=lambda t: _FakePipe(state='menu', fps=120))
+check('longshot probe: menu fps (uncapped) is not taken as the game rate', _lb_menu.probe().fps is None)
+_call = _lb.start_sequence(s60[:200])
+_res = _call.wait(5)
+check('longshot sequence: reply mapped to first_present/frames',
+      _res and _res['first_present'] == 5001 and _res['frames'] == sum(x['frames'] for x in s60[:200]) and
+      _FakePipe.sent[-1]['cmd'] == 'sequence' and _FakePipe.sent[-1]['units'] == 'frames', _res)
+check('longshot sequence: request under the 64 KB line limit',
+      len(json.dumps(_FakePipe.sent[-1], separators=(',', ':'))) < 60000)
+_toomany = [{'buttons': ['A'], 'left_stick': [0, 0], 'frames': 2}, {'buttons': [], 'left_stick': [0, 0], 'frames': 1}] * 250
+try:
+    _lb.start_sequence(_toomany); check('longshot: refuses more than 240 inputs', False)
+except B.BackendError:
+    check('longshot: refuses more than 240 inputs', True)
+_rest = _lb.start_sequence([{'buttons': [], 'left_stick': [0, 0], 'frames': 6}])
+check('longshot: a rest-only chunk is still timed by the game', _rest.wait(2)['frames'] == 6)
+try:
+    B.LongshotBridge(opener=lambda t: _FakePipe(fail='busy')).start_sequence(s60[:50]).wait(2)
+    check('longshot: bridge errors surface as BackendError', False)
+except B.BackendError:
+    check('longshot: bridge errors surface as BackendError', True)
+_c = B.LongshotBridge(opener=lambda t: _FakePipe()).start_sequence(s60[:50]); _c.cancel()
+check('longshot: cancel closes the pipe (bridge lets the input go)', _c.pipe.closed and _c.wait(1) is None)
+_nx = B.NX2DebugServer(port=1)   # nothing listens: offline, so detect() falls through to the next backend
+_saved = B.BACKENDS[:]
+B.BACKENDS[:] = [_nx, _lb]
+_b, _i = B.detect()
+check('detect: picks Longshot when only Longshot answers', _b is _lb and _i.emulator == 'Longshot')
+B.BACKENDS[:] = _saved
+
+# 14. Longshot setup check (read-only): Ocarina controls row and bound note rows
+_toml_clean = '[lines]\npad_a = 0\nkey_a = "69,0"\npad_note_l = -1\nkey_note_l = "0,0"\npad_note_r = -1\nkey_note_r = "0,0"\n'
+_toml_bound = _toml_clean.replace('pad_note_r = -1', 'pad_note_r = 5') + 'key_note_x = "88,0"\n'
+check('note rows: unbound file is clean', B.bound_note_rows(_toml_clean) == [])
+check('note rows: a pad or key binding is found', B.bound_note_rows(_toml_bound) == ['r', 'x'], B.bound_note_rows(_toml_bound))
+check('note rows: absent lines count as unbound', B.bound_note_rows('[system/graphics]\nfoo = 1\n') == [])
+_prof = Path(tempfile.mkdtemp()) / 'profiles' / 'default'
+(_prof / 'settings').mkdir(parents=True); (_prof / 'saves' / 'save' / 'u1').mkdir(parents=True)
+class _SetupPipe(_FakePipe):
+    def __init__(self, ocarina=0, toml=_toml_clean, cap='60', custom='45 FPS', **kw):
+        super().__init__(**kw); self.ocarina, self.cap, self.custom = ocarina, cap, custom
+        (_prof / 'settings' / 'settings.toml').write_text(toml)
+    def write_line(self, obj):
+        if obj['cmd'] == 'option_get' and 'name' not in obj:
+            self.out.append({'id': obj['id'], 'ok': True, 'frame': 1, 'options': [
+                {'key': 'ocarina_controls', 'name': 'Ocarina controls', 'value': self.ocarina},
+                {'key': 'fps_cap', 'name': 'Game frame rate cap', 'value': 7, 'text': self.cap},
+                {'key': 'fps_cap_custom', 'name': 'Custom frame rate cap', 'value': 45, 'text': self.custom}]})
+        elif obj['cmd'] == 'option_get':
+            self.out.append({'id': obj['id'], 'ok': True, 'frame': 1, 'option': {'key': 'ocarina_controls',
+                             'value': self.ocarina, 'text': ['Switch 2', 'N64 / GameCube'][self.ocarina]}})
+        elif obj['cmd'] == 'saves':
+            self.out.append({'id': obj['id'], 'ok': True, 'frame': 1, 'path': str(_prof / 'saves' / 'save' / 'u1')})
+        else:
+            super().write_line(obj)
+check('setup check: good setup has no issues', B.LongshotBridge(opener=lambda t: _SetupPipe()).preflight() == [])
+_iss = B.LongshotBridge(opener=lambda t: _SetupPipe(ocarina=1, toml=_toml_bound)).preflight()
+check('setup check: N64 ocarina controls and bound rows are both reported',
+      len(_iss) == 2 and 'Switch 2' in _iss[0] and 'Ocarina note (R)' in _iss[1] and 'Ocarina note (X)' in _iss[1], _iss)
+check('frame cap: 60 read from the Game frame rate cap row', B.LongshotBridge(opener=lambda t: _SetupPipe()).frame_cap() == 60)
+check('frame cap: Uncapped reads 0, Custom reads its own row',
+      B.LongshotBridge(opener=lambda t: _SetupPipe(cap='Uncapped')).frame_cap() == 0 and
+      B.LongshotBridge(opener=lambda t: _SetupPipe(cap='Custom', custom='45 FPS')).frame_cap() == 45)
+_iss = B.LongshotBridge(opener=lambda t: _SetupPipe(cap='120')).preflight()
+check('setup check: a 120 cap is reported', len(_iss) == 1 and 'Game frame rate cap is 120' in _iss[0], _iss)
+_iss = B.LongshotBridge(opener=lambda t: _SetupPipe(cap='Uncapped')).preflight()
+check('setup check: Uncapped is reported', len(_iss) == 1 and 'Uncapped' in _iss[0], _iss)
+check('setup check: a 30 cap is fine', B.LongshotBridge(opener=lambda t: _SetupPipe(cap='30')).preflight() == [])
+_slow = B.LongshotBridge(opener=lambda t: _SetupPipe(fps=6.9))
+check('timing: a hitch right after a load (6.9 fps) still gives 60 from the cap', _slow.probe().fps == 60.0 and _slow.fps == 60.0)
+_c30 = B.LongshotBridge(opener=lambda t: _SetupPipe(cap='30', fps=58))
+check('timing: the cap wins over the measured rate', _c30.probe().fps == 30.0)
+_nocap = B.LongshotBridge(opener=lambda t: _FakePipe(fps=6.9))
+check('timing: no cap readable and an implausible rate: no rate claimed', _nocap.probe().fps is None and _nocap.fps == 60.0)
+class _NoSetupPipe(_FakePipe):
+    def write_line(self, obj):
+        if obj['cmd'] in ('option_get', 'saves'):
+            self.out.append({'id': obj['id'], 'ok': False, 'frame': 1, 'error': 'unavailable', 'message': 'x'})
+        else:
+            super().write_line(obj)
+check('setup check: unavailable answers never block (no issues claimed)',
+      B.LongshotBridge(opener=lambda t: _NoSetupPipe()).preflight() == [])
+
+# 15. Instrument profiles (measured 2026-12-06): Longshot's linear stick and shorter breath
+from midi_of_time import engine as _E
+check('instrument: Fritchii is the default profile', _E.INSTRUMENT == 'fritchii' and _E.cents_to_y(88) == 0.5)
+check('instrument: switching to Longshot reports a change', _E.set_instrument('longshot') is True)
+check('instrument: Longshot stick is linear (+100c -> y 0.5, -100c -> -0.5)', _E.cents_to_y(100) == 0.5 and _E.cents_to_y(-100) == -0.5)
+check('instrument: Longshot breath limit 5.6 s (sound dies at 6.05 s)', abs(_E.BREATH_S - 5.6) < 1e-9)
+check('instrument: same profile again is no change', _E.set_instrument('longshot') is False)
+check('instrument: unknown profile is ignored', _E.set_instrument('nope') is False and _E.INSTRUMENT == 'longshot')
+_E.set_instrument('fritchii')
+check('instrument: back to Fritchii restores its table', _E.cents_to_y(88) == 0.5 and abs(_E.BREATH_S - 6.3) < 1e-9)
+check('instrument: backends name their profile', B.LongshotBridge.instrument == 'longshot' and B.NX2DebugServer.instrument == 'fritchii')
+
 print(f'\n{ok} passed, {fail} failed')
 sys.exit(1 if fail else 0)

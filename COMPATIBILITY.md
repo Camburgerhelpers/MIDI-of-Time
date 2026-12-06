@@ -1,4 +1,10 @@
-# Compatibility report — MIDI of Time v0.1.1-alpha
+# Compatibility report
+
+## 0.2.0-alpha — Longshot
+
+The release targets Longshot v4.0.0 with control-bridge protocol 1 on Windows x64 and the game capped at 60 FPS. Follow the [setup instructions](README.md#compatibility-and-quick-start). The developer reported successful playback of several songs from the local source build. The **untested** UI label remains while formal in-game regression coverage is pending.
+
+## Historical report — MIDI of Time v0.1.1-alpha
 
 MIDI of Time controls Link through an emulator's **NX2 debug server**. It needs two things:
 - The server's `status` command

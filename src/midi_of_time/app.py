@@ -4,16 +4,16 @@
 Talks to a compatible emulator's debug server (see README: COMPATIBILITY). Portable: settings, logs and
 your Songs folder live next to the program; nothing is installed. Your MIDI files are only read.
 """
-import bisect, json, os, queue, secrets, shutil, socket, subprocess, sys, threading, time, traceback, types
+import argparse, bisect, json, os, queue, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, traceback, types
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 try:
-    from . import engine as P, smart as S, remote as R, backends as B, padwatch as PW
+    from . import engine as P, smart as S, remote as R, backends as B, padwatch as PW, handoff
     from . import __version__
 except ImportError:                       # run as a plain script
-    import engine as P, smart as S, remote as R, backends as B, padwatch as PW
+    import engine as P, smart as S, remote as R, backends as B, padwatch as PW, handoff
     from __init__ import __version__
 
 APP_NAME = 'MIDI of Time'
@@ -25,23 +25,30 @@ ASSETS = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent)) / 'asse
 def _writable(d):
     try:
         d.mkdir(parents=True, exist_ok=True)
-        t = d / '.write-test'; t.write_text('x'); t.unlink()
+        with tempfile.TemporaryFile(dir=d):
+            pass
         return True
     except OSError:
         return False
 
 
 # Portable layout next to the program; falls back to %LOCALAPPDATA% if that folder is read-only (e.g. Program Files).
-_root = BASE if _writable(BASE / 'data') else Path(os.environ.get('LOCALAPPDATA', Path.home())) / APP_NAME
-MIDI_DIR = _root / 'Songs'
-APP_DIR = _root / 'data'
+MIDI_DIR = BASE / 'Songs'
+APP_DIR = BASE / 'data'
 STATE_FILE = APP_DIR / 'settings.json'
 LOG_FILE = APP_DIR / 'midi-of-time.log'
 FPS = 30.0                      # updated from the game's reported frame rate (30 or 60 mode)
 CHUNK_MIN_FRAMES = 240          # send in pieces of at least ~8 s, always cut at a rest
 NOWIN = 0x08000000 if os.name == 'nt' else 0   # CREATE_NO_WINDOW
 BACKEND = B.BACKENDS[0]          # the connection layer; see backends.py
-APP_DIR.mkdir(parents=True, exist_ok=True); MIDI_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def initialize_storage():
+    global MIDI_DIR, APP_DIR, STATE_FILE, LOG_FILE
+    root = BASE if _writable(BASE / 'data') else Path(os.environ.get('LOCALAPPDATA', Path.home())) / APP_NAME
+    MIDI_DIR, APP_DIR = root / 'Songs', root / 'data'
+    STATE_FILE, LOG_FILE = APP_DIR / 'settings.json', APP_DIR / 'midi-of-time.log'
+    APP_DIR.mkdir(parents=True, exist_ok=True); MIDI_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def log(msg):
@@ -196,11 +203,13 @@ def resume_chunks(steps, frame):
 
 
 def split_chunks(steps):
-    """Pieces of <=1000 steps (server limit), cut at rests so a seam never interrupts a held note."""
+    """Pieces within the connected backend's step limit (Fritchii 1000, Longshot 240), cut at rests so a seam never
+    interrupts a held note."""
+    limit = getattr(globals().get('BACKEND'), 'max_steps', 1000)
     out, cur, frames, start = [], [], 0, 0
     for s in steps:
         cur.append(s); frames += s['frames']
-        if (not s['buttons'] and frames >= CHUNK_MIN_FRAMES) or len(cur) >= 1000:
+        if (not s['buttons'] and frames >= CHUNK_MIN_FRAMES) or len(cur) >= limit:
             out.append((start, cur)); start += frames; cur, frames = [], 0
     if cur:
         out.append((start, cur))
@@ -295,7 +304,8 @@ BG, PANEL, INK, GOLD, DIM, GREEN, RED, AMBER = '#17140f', '#231e16', '#efe3c2', 
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, incoming=None, initial_file=None):
+        initialize_storage()
         super().__init__()
         self.title(f'{APP_NAME} {__version__}'); self.configure(bg=BG); self.geometry('1000x660'); self.minsize(900, 620)
         try:
@@ -307,11 +317,19 @@ class App(tk.Tk):
         self.segs, self.items, self.want_play = [], [], None
         self.connected, self.view, self.sticky_until, self.compat, self.compat_said = False, 'all', 0, None, None
         self.library_hits = []
+        self.incoming = incoming if incoming is not None else queue.Queue()
+        self.handoff_pending, self.autoplay_job = None, None
         self.remote_q, self.total, self.pending = queue.Queue(), 0, None
         if not self.state.get('remote_pin'):
             self.state['remote_pin'] = f'{secrets.randbelow(1000000):06d}'; save_state(self.state)
-        first_run_files()
+        if initial_file is None:
+            first_run_files()
+        else:
+            self.view = 'lib'  # Opening one file never lists or searches the library.
         self._style(); self._build(); self.refresh_list(); self.start_remote()
+        if initial_file is not None:
+            self.after_idle(self.receive_file, initial_file)
+        self.after(100, self.drain_handoffs)
         self.pad = PW.Shortcuts(lambda k: self.after(0, self.pad_key, k))
         self.after(300, self.poll_status); self.after(100, self.tick); self.after(100, self.drain_remote)
         self.protocol('WM_DELETE_WINDOW', self.on_close)
@@ -335,7 +353,7 @@ class App(tk.Tk):
         self.status_dot = tk.Label(top, text='●', bg=BG, fg=DIM, font=('Segoe UI', 16)); self.status_dot.pack(side='right')
         self.status_lbl = tk.Label(top, text='Checking for the game…', bg=BG, fg=INK, font=('Segoe UI', 12))
         self.status_lbl.pack(side='right', padx=6)
-        self.start_btn = self.btn(top, 'Start game', self.start_game); self.start_btn.pack(side='right', padx=10)
+        self.start_btn = self.btn(top, 'Start emulator', self.start_game)
 
         body = tk.Frame(self, bg=BG); body.pack(fill='both', expand=True, padx=18, pady=6)
         body.columnconfigure(0, weight=3); body.columnconfigure(1, weight=2, minsize=370); body.rowconfigure(0, weight=1)
@@ -561,7 +579,22 @@ class App(tk.Tk):
         self.progress['value'] = 0; self.time_lbl.config(text=f'0:00 / {fmt(total / FPS)}'); self.follow_lbl.config(text='')
         self.update_buttons()
         if getattr(self, 'want_play', None) == p:
-            self.want_play = None; self.after(800, self.on_play)
+            self.want_play = None; self.schedule_autoplay(800, self.on_play)
+
+    def cancel_autoplay(self):
+        self.want_play = None
+        if self.autoplay_job is not None:
+            self.after_cancel(self.autoplay_job)
+            self.autoplay_job = None
+
+    def schedule_autoplay(self, delay, action):
+        self.cancel_autoplay()
+
+        def run():
+            self.autoplay_job = None
+            action()
+
+        self.autoplay_job = self.after(delay, run)
 
     def reprepare(self):
         if not self.song:
@@ -589,6 +622,42 @@ class App(tk.Tk):
             self.library_hits = [Path(f)]; self.view = 'lib'; self.refresh_list()
             self.listbox.selection_set(0); self.on_select()
 
+    def drain_handoffs(self):
+        if self.handoff_pending is None:
+            try:
+                path = self.incoming.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                self.receive_file(path)
+        self.after(100, self.drain_handoffs)
+
+    def receive_file(self, path):
+        if self.wm_state() == 'iconic':
+            self.deiconify()
+        self.lift()
+        self.focus_force()
+        if not path.is_file():
+            messagebox.showerror(APP_NAME, f'MIDI file not found:\n{path}', parent=self)
+            return
+        if (self.play or self.paused_at is not None) and not messagebox.askyesno(
+                'Replace current song?', f'Stop the current song and load {path.name}?', parent=self):
+            return
+        self.cancel_autoplay()
+        if self.play:
+            self.handoff_pending = path
+            self.play.pause_req = False
+            self.on_stop()
+        else:
+            self.show_handoff_file(path)
+
+    def show_handoff_file(self, path):
+        self.paused_at = self.pause_frame = None
+        self.view, self.library_hits = 'lib', [path]
+        self.refresh_list()
+        self.load_song(path, autoplay=False)
+        self.update_buttons()
+
     def add_to_songs(self):
         p = self.selected_path()
         if not p:
@@ -611,9 +680,9 @@ class App(tk.Tk):
         if self.play or not self.prepared:
             return
         if not self.connected:
-            if self.compat is not None and self.compat.state == 'incompatible':
+            if self.compat is not None and (self.compat.state == 'incompatible' or self.compat.access_denied):
                 self.say(self.compat.message); return
-            self.say('The game isn\'t connected yet. Press Start game, or wait for the status to turn green.'); return
+            self.say('The game isn\'t connected yet. Start it and wait for the connection status to update.'); return
         steps, total = self.prepared
         pf = getattr(self, 'pause_frame', None) if self.paused_at is not None else None
         self.paused_at, self.pause_frame = None, None
@@ -641,7 +710,7 @@ class App(tk.Tk):
                 self.on_stop()
             elif key in ('left', 'right'):
                 self.paused_at = None; self.progress['value'] = 0; self.update_buttons()
-                self.set_status('Game connected' if self.connected else 'Game not running', GREEN if self.connected else DIM)
+                self.set_status('Checking for the game…', DIM)
                 self.say('You left the Ocarina, so the paused song was dropped. Take it out and press Play.')
 
     def on_pause(self):
@@ -658,7 +727,7 @@ class App(tk.Tk):
         self.paused_at = None
         if not self.play:
             release_all(); self.progress['value'] = 0
-            self.set_status('Game connected' if self.connected else 'Game not running', GREEN if self.connected else DIM)
+            self.set_status('Checking for the game…', DIM)
             self.update_buttons()
         self.say('Stopped. All buttons released.')
 
@@ -670,6 +739,11 @@ class App(tk.Tk):
             self.write_playback_log(pb)
         except Exception as e:  # noqa: BLE001
             log(f'playback log failed: {e}')
+        if self.handoff_pending is not None:
+            path, self.handoff_pending = self.handoff_pending, None
+            self.set_status('Checking for the game…', DIM)
+            self.show_handoff_file(path)
+            return
         if getattr(pb, 'pause_req', False) and not pb.error:
             self.paused_at = pb.i
             self.set_status('Paused', AMBER); self.say('Paused. Press Resume or D-pad up to continue from the last phrase.')
@@ -684,7 +758,7 @@ class App(tk.Tk):
             self.progress['value'] = 1000
             self.set_status('Finished', GREEN); self.say('Finished! Pick another song or press Play again.')
             if self.auto_next.get():
-                self.after(1500, self.play_next)
+                self.schedule_autoplay(1500, self.play_next)
         self.update_buttons()
 
     def write_playback_log(self, pb):
@@ -743,43 +817,76 @@ class App(tk.Tk):
             self.after(2000, self.poll_status); return
 
         def work():
-            info = BACKEND.probe()
-            running = info.state != 'offline' or game_running(Path(self.state.get('emulator') or '').name)
-            self.after(0, self.status_result, info, running)
+            global BACKEND
+            try:
+                backend, info = B.detect()          # Fritchii (TCP) or Longshot (named pipe): whichever answers
+            except Exception as e:                  # noqa: BLE001 - retry even if a probe raises unexpectedly
+                log(f'connection probe failed: {e}')
+                self.after(2500, self.poll_status)
+                return
+            if backend is not BACKEND and info.state != 'offline':
+                if not self.play and self.paused_at is None:
+                    BACKEND = backend
+                    log(f'connection: {backend.display}')
+                else:
+                    info = BACKEND.probe()
+            issues = []
+            if info.usable and hasattr(BACKEND, 'preflight'):
+                try:
+                    issues = BACKEND.preflight()        # read-only setup check (Longshot: note rows, Ocarina controls)
+                except Exception as e:                  # noqa: BLE001 - a failed check must never block playing
+                    log(f'setup check failed: {e}')
+            self.after(0, self.status_result, info, issues)
         threading.Thread(target=work, daemon=True).start()
 
-    def status_result(self, info, running):
+    def status_result(self, info, issues=()):
+        self.after(2500, self.poll_status)
         self.connected, self.compat = info.usable, info
+        issues = list(issues)
+        if issues != getattr(self, 'setup_said', []):
+            self.setup_said = issues
+            for msg in issues:
+                self.say('Setup: ' + msg); log('setup: ' + msg)
+            if not issues and info.usable:
+                log('setup: all checks passed')
         if info.usable and info.fps:
             self.set_game_fps(float(info.fps))
+        if info.usable:
+            self.set_instrument(getattr(BACKEND, 'instrument', 'fritchii'))
         if not self.play and self.paused_at is None and time.time() > self.sticky_until:
-            if info.state == 'verified':
+            if info.usable and issues:
+                self.set_status(f'Connected: {info.build or "game"} - fix setup ({len(issues)})', AMBER)
+            elif info.state == 'verified':
                 self.set_status('Game connected', GREEN)
             elif info.state == 'untested':
                 self.set_status(f'Connected: {info.build or "unknown emulator"} (untested)', AMBER)
             elif info.state == 'incompatible':
                 self.set_status('Incompatible emulator', RED)
-            elif running:
-                self.set_status('Game running without the debug link', AMBER)
+            elif info.access_denied:
+                self.set_status('Longshot bridge access denied', AMBER)
             else:
                 self.set_status('Game not running', DIM)
-            if info.state in ('untested', 'incompatible') and self.compat_said != info.message:
-                self.compat_said = info.message; self.say(info.message); log('compatibility: ' + info.message)
-            elif info.state == 'offline' and running and self.compat_said != 'nolink':
-                self.compat_said = 'nolink'
-                self.say('The emulator was started without the debug server. Close it, then use Start game here '
-                         '(or see the README for starting it yourself).')
-        self.start_btn.config(state='disabled' if running else 'normal')
-        if info.usable and self.start_btn.winfo_ismapped():
-            self.start_btn.pack_forget()
-        elif not info.usable and not self.start_btn.winfo_ismapped():
+            message = info.message if info.state in ('untested', 'incompatible') or info.access_denied else None
+            if self.compat_said != message:
+                self.compat_said = message
+                if message:
+                    self.say(message); log('connection status: ' + message)
+        can_start = self.can_start_emulator()
+        self.start_btn.config(state='normal' if can_start else 'disabled')
+        if can_start and not self.start_btn.winfo_manager():
             self.start_btn.pack(side='right', padx=10)
-        self.after(2500, self.poll_status)
+        elif not can_start and self.start_btn.winfo_manager():
+            self.start_btn.pack_forget()
+
+    def can_start_emulator(self):
+        return self.compat is not None and self.compat.state == 'offline' and not self.compat.access_denied
 
     def start_game(self):
+        if not self.can_start_emulator():
+            return
         exe = self.state.get('emulator') or ''
         if not exe or not Path(exe).is_file():
-            exe = filedialog.askopenfilename(title='Find your emulator (for example fritchii.exe)',
+            exe = filedialog.askopenfilename(title='Choose a Fritchii or Lichii executable',
                                              filetypes=[('Programs', '*.exe')])
             if not exe:
                 return
@@ -789,9 +896,10 @@ class App(tk.Tk):
                                                filetypes=[('Game files', '*.nup *.nsp *.xci *.nca'), ('All files', '*.*')])
                 self.state['game'] = g or ''; save_state(self.state)
         if game_running(Path(exe).name):
-            self.say('The emulator is already running. If it was started without MIDI of Time, close it and press Start game.')
+            self.say('The emulator is already running. If it was started without MIDI of Time, close it and press Start emulator.')
             return
-        env = dict(os.environ); env[BACKEND.launch_env[0]] = BACKEND.launch_env[1]   # only for this emulator process
+        launch = BACKEND.launch_env or B.BACKENDS[0].launch_env    # Longshot is started from its own launcher
+        env = dict(os.environ); env[launch[0]] = launch[1]   # only for this emulator process
         args = [exe] + (['-g', self.state['game']] if self.state.get('game') and Path(self.state['game']).is_file() else [])
         try:
             subprocess.Popen(args, cwd=str(Path(exe).parent), env=env)
@@ -807,6 +915,13 @@ class App(tk.Tk):
             FPS = new; log(f'game frame rate mode: {new:.0f} FPS')
             if self.song:
                 self.paused_at = None; self.reprepare()
+
+    def set_instrument(self, name):
+        """Use the connected game's measured stick table and breath limit (engine.INSTRUMENTS)."""
+        if not self.play and self.paused_at is None and P.set_instrument(name):
+            log(f'instrument profile: {name}')
+            if self.song:
+                self.reprepare()
 
     # ---------- advanced
     def open_advanced(self):
@@ -900,7 +1015,8 @@ class App(tk.Tk):
         if nxt >= len(self.items):
             self.say('That was the last song in the list.'); return
         if self.play:
-            self.play.stop(); self.after(400, lambda: self.load_song(self.items[nxt], autoplay=True)); return
+            path = self.items[nxt]
+            self.play.stop(); self.schedule_autoplay(400, lambda: self.load_song(path, autoplay=True)); return
         self.load_song(self.items[nxt], autoplay=True)
 
     # ---------- phone remote
@@ -1017,17 +1133,39 @@ def fmt(sec):
     sec = max(0, int(sec)); return f'{sec // 60}:{sec % 60:02d}'
 
 
+def show_launcher_message(message, *, error=False):
+    root = tk.Tk(); root.withdraw()
+    try:
+        (messagebox.showerror if error else messagebox.showinfo)(APP_NAME, message, parent=root)
+    finally:
+        root.destroy()
+
+
 def main():
-    guard = socket.socket()
-    try:
-        guard.bind(('127.0.0.1', 6548))          # one window at a time
-    except OSError:
-        r = tk.Tk(); r.withdraw()
-        messagebox.showinfo(APP_NAME, f'{APP_NAME} is already open.'); return
-    try:
-        App().mainloop()
-    except Exception as e:  # noqa: BLE001
-        log('crash: ' + ''.join(traceback.format_exception(e))); raise
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument('--open-midi', type=handoff.midi_path, metavar='PATH', help='Load a MIDI file without playing it')
+    initial_file = parser.parse_args().open_midi
+    with socket.socket() as guard:
+        if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            guard.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            guard.bind(handoff.ADDRESS)
+        except OSError:
+            if initial_file is None:
+                show_launcher_message(f'{APP_NAME} is already open or its local port is in use.')
+                return
+            try:
+                handoff.send_to_running(initial_file)
+            except (OSError, ValueError):
+                show_launcher_message('Could not reach MIDI of Time. If an older copy is open, close it and try again.', error=True)
+            return
+        guard.listen(4)
+        incoming = queue.Queue(maxsize=16)
+        handoff.start_listener(guard, incoming)
+        try:
+            App(incoming, initial_file).mainloop()
+        except Exception as e:  # noqa: BLE001
+            log('crash: ' + ''.join(traceback.format_exception(e))); raise
 
 
 if __name__ == '__main__':
