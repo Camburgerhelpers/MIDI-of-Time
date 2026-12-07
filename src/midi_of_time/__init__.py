@@ -1,2 +1,2 @@
-"""MIDI of Time - Link plays your MIDI files on his Ocarina (Ocarina of Time remake, via emulator debug server)."""
-__version__ = '0.2.0-alpha'
+"""MIDI of Time performs MIDI melodies on Link’s Ocarina in Longshot."""
+__version__ = '0.2.1-alpha'

@@ -1,129 +1,71 @@
 # MIDI of Time
 
-**Load a MIDI file, press Play, and Link performs it on his own Ocarina** in the *Ocarina of Time* remake running in Longshot.
+**Turn a MIDI file into a performance on Link’s Ocarina in Longshot.** MIDI of Time arranges a melody for the instrument and sends timed controller input. Longshot plays the game’s own Ocarina sound.
 
-MIDI of Time does not play any audio of its own. It sends controller input to the emulator, and the game's real Ocarina makes the sound. That includes notes, sharps and flats, slurs, pitch bends and vibrato.
+**Current release: v0.2.1-alpha · Windows x64 · Longshot v4.0.0 at 60 FPS**
 
-[![Watch: Link plays Dr. Wily Stage 1 (Mega Man 2) on the real in-game Ocarina](https://img.youtube.com/vi/Uw753Ddfy60/hqdefault.jpg)](https://www.youtube.com/watch?v=Uw753Ddfy60)
+[Download the portable ZIP](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/download/v0.2.1-alpha/MIDI-of-Time-0.2.1-alpha-win64.zip) · [SHA-256 checksum](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/download/v0.2.1-alpha/MIDI-of-Time-0.2.1-alpha-win64.zip.sha256) · [Release notes](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/tag/v0.2.1-alpha)
 
-▶ **[Watch the demo: Link plays Dr. Wily Stage 1 (Mega Man 2)](https://www.youtube.com/watch?v=Uw753Ddfy60)**
+## How it plays your MIDI
 
-> **Longshot prerelease v0.2.0-alpha.** See [setup and download](#compatibility-and-quick-start).
+- **Follow the tune.** Smart mode can follow the melody between tracks and fill gaps from another part. One Part lets you select the track yourself.
+- **Fit the Ocarina.** The arranger shifts whole phrases by octaves where possible and compensates for the instrument’s pitch offsets.
+- **Keep the expression.** Slurs connect notes without a fresh attack. The engine reads MIDI pitch bend and modulation. The Longshot profile plans breaths within a 5.6-second limit and uses an eight-frame release at 60 FPS, about 0.13 seconds.
+- **Shape a performance.** Adjust speed, transpose, start point, tuning, slurs, vibrato, and gap filling. Use **Apply** to try the selected settings, or **Save as this song’s default** to remember them for a file in My Songs.
 
-![MIDI of Time main window](docs/screenshot-main.png)
+## Playback controls
 
----
+Use Play, Pause, Resume, Stop, or Next from the desktop. Open a MIDI directly, add files to Songs, or search your library. The song table displays file name, parent folder, and size. Click a column heading to sort. Drag a column boundary to resize that column, or double-click the boundary to fit the visible list’s contents. The app remembers column widths, window size, and the pane divider when you close it. Drag the divider between the song table and the playback panel to give either pane more space. Favorites and Recent are stored with this copy of the app. Optional Everything integration speeds up library search.
 
-## Features
+| XInput D-pad | During playback or pause |
+| --- | --- |
+| ↑ Up | Pause or resume |
+| ↓ Down | Stop |
+| ← Left or Right → | Stop and release injected input |
 
-- **One-click playback:** pick a song, press **PLAY**. Pause, Resume, Stop, a progress bar and auto-play of the next song are included.
-- **Controller kill switch:** press **D-pad left or right** on your controller during a song (putting the Ocarina away, or opening the song menu) and playback stops instantly, releasing every button. Needs an XInput controller (Xbox-style; most modern pads).
-- **Controller shortcuts while a song is playing or paused:** D-pad up = pause / resume (resumes at the note you paused on), D-pad down = stop. They never start a song. The bumpers/triggers still shift the whole song a half step, as in the game.
-- **Smart mode** (default) follows the tune across a MIDI's parts. When the melody moves from flute to violin to trumpet, Link follows it. It also fills short pauses from whichever part is still playing.
-- **One part mode** plays a single track that you choose.
-- **Fits songs to Link's range:** whole phrases move by octaves into the Ocarina's range (about C5 to E6), so runs keep their shape.
-- **Expressive playing:**
-  - Connected notes slur without re-attacking.
-  - MIDI pitch bend and the mod wheel (vibrato) are used.
-  - **Smart breathing:** the game silences the Ocarina about 6.8 s after the last real breath. MIDI of Time places a short breath (4 frames, ~0.13 s) before that happens, at the most musical spot nearby, without changing the song's timing.
-  - Each note is tuned with the stick to correct the instrument's built-in pitch offsets.
-- **Songs folder** next to the program. You can also open any MIDI file directly, or search your whole MIDI folder (instant if [Everything](https://www.voidtools.com/) is installed).
-- **Favorites, Recent, and sort by name or size.**
-- **Advanced settings:** which part to play, gap-fill part, tuning, slurs, vibrato, speed, transpose and start point. You can save any of these as a song's default.
-- **Optional phone remote:** control playback from your phone's browser on your home Wi-Fi. It is off by default and PIN-protected.
-- **Portable:** no installer and no Python needed. Unzip it and run it.
-- **Built-in demo song** (original, generated by the program) for testing your setup.
+While stopped or paused, click the playback meter to choose a jump point. Press **Play From** to start on the note at that point. Click again to move the point, or press **Stop** to clear it. If you set **Start at** in Advanced, the bar jumps within the prepared section. Pause before clicking during playback.
 
-## Compatibility and quick start
+The shortcuts never start a song. Keep next-song autoplay off while browsing game menus.
 
-**This Windows x64 prerelease targets Longshot v4.0.0 at 60 FPS.** For Fritchii, download the [previous alpha](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/tag/v0.1.1-alpha). The demo video above is from the earlier Fritchii build.
+To control playback from your phone, enable **Phone remote** in **Advanced… → Settings…**, then restart MIDI of Time. Open the address shown in the app on the same private network and enter the PIN. Both the remote and autoplay are off by default.
 
-1. Download [MIDI-of-Time-0.2.0-alpha-win64.zip](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/tag/v0.2.0-alpha) and extract the entire ZIP to a writable folder. Keep `MIDI of Time.exe` and `_internal` together. No installer or Python installation is needed.
-2. In your Longshot installation, add `HOS_CONTROL=midioftime` to `data\profiles\default\longshot_env.txt` (or use the folder for your active profile). Keep any other settings in that file. Start the game from Longshot so it reads the setting.
-3. In the game's own Options, set **Swap Ocarina-Playing Controls** to **Classic**. In Longshot's F1 menu, set **Controls → Ocarina controls** to **Switch 2**, the five Ocarina note bindings under **Controls → Controller** to **None**, and **Graphics → Game frame rate cap** to **60**.
-4. Run `MIDI of Time.exe` under the same Windows account and elevation as Longshot. The app can show **Connected: Longshot v4.0.0 (untested)** while allowing playback. See [Compatibility](COMPATIBILITY.md) for the test coverage.
-5. Load your save, take out the Ocarina and pick **MIDI of Time - Demo** in the app. Press **PLAY**. Add your own MIDI files through **Open a MIDI file…** or the **Songs** folder beside the executable.
+A compatible application can use `"MIDI of Time.exe" --open-midi "C:\path\to\song.mid"`. This loads the file without starting playback and asks before replacing an active or paused song.
 
-Only press Play while Link is holding the Ocarina. The app sends real controller input. Use **Stop**, **D-pad down**, or **D-pad left/right** to stop playback. The controller shortcuts require XInput.
+## Quick start
 
-A separate launcher can use `"MIDI of Time.exe" --open-midi "C:\path\to\song.mid"` to load a song without autoplay. This works when the app is closed or already running.
+1. Extract the whole ZIP to a writable folder. Keep `MIDI of Time.exe` and the `_internal` folder together. The ZIP bundles the runtime.
+2. In the Longshot installation, open `data\profiles\default\longshot_env.txt` or the corresponding file for your active profile. Create the text file if missing. Add `HOS_CONTROL=midioftime` and keep any other lines. Start or restart the game through Longshot.
+3. In the **game’s Options**, set **Swap Ocarina-Playing Controls** to **Classic**. This option appears once you have an Ocarina.
+4. In the **Longshot F1 menu**, set **Controls → Ocarina controls** to **Switch 2**, set each Ocarina note row (L, R, A, Y, X) under **Controls → Controller** to **None**, and set **Graphics → Game frame rate cap** to **60**.
+5. Run **MIDI of Time.exe** with the same Windows account and privilege level as Longshot. Wait for a **Connected: Longshot v4.0.0** status.
+6. Load your save, take out the Ocarina, select the built-in **MIDI of Time - Demo**, and press **Play**.
 
-## Phone remote (optional)
+**Only press Play while Link is ready to play notes.** The app cannot detect when Link puts the Ocarina away or a menu interrupts him. Click **Stop** or use the XInput stop shortcut to release input.
 
-Open **Advanced… → Settings…**, tick **Phone remote**, then restart MIDI of Time. The bottom of the window shows an address such as `http://192.168.x.x:8765` and a 6-digit PIN.
+## FAQ
 
-1. Open that address in your phone's browser (same Wi-Fi as the PC).
-2. Enter the PIN.
-3. Optionally, use **Add to Home Screen**.
+**Can Link play chords?** The Ocarina plays one note at a time. Try One Part if Smart mode follows the accompaniment. Very fast passages can skip notes and wide melodies may jump octaves.
 
-The remote only works on your home network. After 5 wrong PINs, that device is locked out for a minute. **New PIN** in Settings changes the PIN. Windows Firewall will ask once; allow **Private networks** only.
+**Where are my favorites in a fresh extraction?** Settings, the library path, and favorites are local to each portable copy. Use **Advanced… → Settings…** to set your MIDI folder.
 
-## How it works
+**Why is the connection labeled “untested”?** The bridge responded, but that Longshot version has no verified compatibility entry. See [compatibility](COMPATIBILITY.md) and [connection troubleshooting](TROUBLESHOOTING.md#connection-status).
 
-1. The MIDI file is read and one melody line is chosen: Smart mode follows the tune across parts, and One part mode uses a single track.
-2. Each note is mapped to a real Ocarina fingering:
-   - Five base buttons
-   - L/ZL for sharps and flats
-   - The left stick for bends, tuning and vibrato
-   This uses an instrument model measured from recordings of the game.
-3. The fingerings are sent to Longshot's control bridge as frame-timed controller input. The game's Ocarina plays them.
+**Why does Windows show a SmartScreen warning?** The alpha is unsigned. Use the official release and [verify the ZIP’s checksum](TROUBLESHOOTING.md#download-and-checksum).
 
-More detail: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
+**Where do I report an issue?** Use [GitHub Issues](https://github.com/Camburgerhelpers/MIDI-of-Time/issues). See [what to include](TROUBLESHOOTING.md#reporting-bugs).
 
-## The Ocarina Research Lab
+## Ocarina Research Lab
 
-MIDI of Time grew out of hands-on experiments with the remake's playable Ocarina. Alongside the app, this repository publishes the research behind it:
-- the controller mapping
-- frequency and stick-bend measurements
-- the breath limit
-- test methods and tools
-- historical community song sources
-- open questions
+[Longshot performance engine](docs/HOW-IT-WORKS.md) · [Ocarina Research Lab](https://github.com/Camburgerhelpers/MIDI-of-Time/blob/v0.2.1-alpha/docs/research/README.md)
 
-- [Research index](docs/research/README.md)
-- [Controller buttons and pitch map](docs/research/01-controls-and-pitches.md)
-- [Audio measurements and charts](docs/research/02-acoustic-measurements.md), including the 2026-11-15 breath measurement
-- [How MIDI of Time performs notes](docs/research/03-midi-performance-engine.md)
-- [Reproduce the tests](docs/research/04-reproduce-tests.md)
-- [Historical Ocarina song sources](docs/research/05-historical-sources.md)
-- [Evidence register and outstanding tests](docs/research/06-evidence-register.md)
-
-The research notes separate **measured** results from **derived or predicted** behavior and from **unresolved** questions. Measured peaks are not certified fundamental frequencies. The validated layout is an Xbox-labelled 8BitDo Ultimate 2C with the game's **Classic** Ocarina controls on Fritchii v5.8.4, not every controller or emulator.
-
-## Known limitations
-
-- **Link plays one note at a time.** Chords are reduced to the top note, or to the melody in Smart mode.
-- **Range is about 1.3 octaves (C5–E6).** Notes outside it move by octaves, so wide melodies can jump.
-- **Breathing:** Link takes a short breath about every 5.6 s, so very long held notes are split, and you may hear brief breaths in fast passages.
-- **The app can't detect whether the Ocarina is out.** See the warning above. The D-pad kill switch only reacts to *you* pressing D-pad left/right; if the game itself takes the Ocarina away (a cutscene, getting hit), press Stop or D-pad down.
-- **Kill switch and shortcuts need an XInput controller.** Other controllers are not watched (the log says "no XInput controller found").
-- **Smart mode guesses** which part carries the tune, and sometimes guesses wrong. Switch to **One part**, or choose the part in Advanced, then save it as the song's default.
-- **Very fast passages** (faster than about 15 notes per second) skip some notes.
-- **A MIDI track named `[Link]`** always wins in One part mode. Use this for arrangements you make yourself.
-
-## Troubleshooting
-
-See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+The lab preserves controller maps, frequency and stick-bend measurements, breath experiments, and community song sources with their original test conditions.
 
 ## Building from source
 
-Requires Python 3.12 or newer, with tkinter. There are no third-party runtime dependencies.
+Use Python with Tkinter. From the repo root, run `python tests/test_offline.py` for offline checks or `.\build\build.ps1` in PowerShell to build the portable ZIP. To launch the app from source, run `python -m midi_of_time` from `src`.
 
-```powershell
-python -m pip install pyinstaller          # build only
-python tests\test_offline.py               # offline tests
-python -m midi_of_time                     # run from source (from the src folder)
-build\build.ps1                            # makes dist\MIDI of Time\
-```
+## Credits and licensing
 
-## Legal
+[Credits](CREDITS.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-MIDI of Time is a fan-made tool. It is **not affiliated with or endorsed by Nintendo**. *The Legend of Zelda* and *Ocarina of Time* are trademarks of Nintendo.
-
-This project contains **no Nintendo game files, no emulator files and no copyrighted music**. The included demo song is an original sequence generated by the program. Use your own legally obtained game and your own MIDI files.
-
-License: see [LICENSE](LICENSE). Third-party components: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Credits
-
-See [CREDITS.md](CREDITS.md).
+MIDI of Time includes an original generated demo. Use your own game and MIDI files. The project is independent of Nintendo.

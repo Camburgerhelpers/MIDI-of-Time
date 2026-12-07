@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """MIDI of Time - pick a MIDI, press PLAY, and Link plays it on his own Ocarina in the Ocarina of Time remake.
 
-Talks to a compatible emulator's debug server (see README: COMPATIBILITY). Portable: settings, logs and
+Talks to Longshot's local control bridge. Portable: settings, logs and
 your Songs folder live next to the program; nothing is installed. Your MIDI files are only read.
 """
 import argparse, bisect, json, os, queue, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, traceback, types
+from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, font, messagebox
 
 try:
     from . import engine as P, smart as S, remote as R, backends as B, padwatch as PW, handoff
@@ -37,10 +38,10 @@ MIDI_DIR = BASE / 'Songs'
 APP_DIR = BASE / 'data'
 STATE_FILE = APP_DIR / 'settings.json'
 LOG_FILE = APP_DIR / 'midi-of-time.log'
-FPS = 30.0                      # updated from the game's reported frame rate (30 or 60 mode)
+FPS = 60.0                      # updated from Longshot's game frame rate if available
 CHUNK_MIN_FRAMES = 240          # send in pieces of at least ~8 s, always cut at a rest
 NOWIN = 0x08000000 if os.name == 'nt' else 0   # CREATE_NO_WINDOW
-BACKEND = B.BACKENDS[0]          # the connection layer; see backends.py
+BACKEND = B.LongshotBridge()
 
 
 def initialize_storage():
@@ -89,7 +90,14 @@ def find_everything():
 
 
 # ------------------------------------------------------------------ state
-DEFAULT_STATE = {'favorites': [], 'recent': [], 'library': '', 'emulator': '', 'game': '', 'remote': False,
+SONG_COLUMNS = (
+    ('name', 'File name', 255, 144, 'w'),
+    ('folder', 'Folder', 150, 95, 'w'),
+    ('size', 'Size', 86, 68, 'e'),
+)
+SONG_PANE_MIN = 355
+
+DEFAULT_STATE = {'favorites': [], 'recent': [], 'library': '', 'remote': False,
                  'remote_port': 8765, 'sort': 'name', 'auto_next': False}
 
 
@@ -126,15 +134,29 @@ def analyze(path):
             pass
     tagged = next((k for k, tr in enumerate(tracks) if tr['name'].strip().lower() == '[link]' and tr['notes']), None)
     try:
-        auto = tagged if tagged is not None else defaults.get('track', P.auto_track(rows))
+        auto = defaults.get('track')
+        if not any(row[0] == auto for row in rows):
+            auto = tagged if tagged is not None else P.auto_track(rows)
     except SystemExit:
         raise ValueError('This MIDI only has drums - nothing for Link to play.')
     return {'path': Path(path), 'div': div, 'tempos': tempos, 'tracks': tracks, 'rows': rows,
             'auto': auto, 'defaults': defaults, 'tagged': tagged}
 
 
+@dataclass(frozen=True)
+class MidiTimeline:
+    """Map playback frames back to timestamps in the original MIDI."""
+    start: float
+    first_note: float
+    duration: float
+    seconds_per_frame: float
+
+    def position(self, frame):
+        return min(self.duration, self.first_note + frame * self.seconds_per_frame)
+
+
 def arrange(song, o):
-    """Same pipeline as the player's main(); returns steps, stats, warnings."""
+    """Prepare playback steps and their position on the full melody timeline."""
     tracks, t2s = song['tracks'], P.tick_to_sec(song['div'], song['tempos'])
     tn = o['track']
     tr = tracks[tn]
@@ -164,7 +186,9 @@ def arrange(song, o):
         if extra:
             sky = P.skyline(sorted([(s, e, p, ch) for s, cut, e, p, ch in sky] + extra))
     mel = [(t2s(s), t2s(cut), t2s(e), p, ch) for s, cut, e, p, ch in sky]
-    mel = [n for n in mel if n[0] >= o['start']]
+    duration = max((note[1] for note in mel), default=0.0)
+    start = max(0.0, o['start'])
+    mel = [n for n in mel if n[0] >= start]
     if not mel:
         raise ValueError('No notes after that start point.')
     first = mel[0][0]
@@ -189,7 +213,8 @@ def arrange(song, o):
     if total / FPS > 480:
         warn.append(f'Long song ({total / FPS / 60:.0f} min).')
     seg_frames = [(max(0, round((t - first) / a.speed * FPS)), k) for t, k in segs]
-    return steps, total, warn, seg_frames
+    timeline = MidiTimeline(start, first, duration, a.speed / FPS)
+    return steps, total, warn, seg_frames, timeline
 
 
 def resume_chunks(steps, frame):
@@ -203,13 +228,11 @@ def resume_chunks(steps, frame):
 
 
 def split_chunks(steps):
-    """Pieces within the connected backend's step limit (Fritchii 1000, Longshot 240), cut at rests so a seam never
-    interrupts a held note."""
-    limit = getattr(globals().get('BACKEND'), 'max_steps', 1000)
+    """Split at rests where possible and respect Longshot’s step limit."""
     out, cur, frames, start = [], [], 0, 0
     for s in steps:
         cur.append(s); frames += s['frames']
-        if (not s['buttons'] and frames >= CHUNK_MIN_FRAMES) or len(cur) >= limit:
+        if (not s['buttons'] and frames >= CHUNK_MIN_FRAMES) or len(cur) >= BACKEND.max_steps:
             out.append((start, cur)); start += frames; cur, frames = [], 0
     if cur:
         out.append((start, cur))
@@ -220,30 +243,15 @@ def release_all():
     BACKEND.release()
 
 
-# Emulator program names. Fritchii v6+ runs as fritchii.exe and keeps a small lichii.exe forwarder next to it;
-# Fritchii v5.x and other Lichii builds run as lichii.exe.
-KNOWN_EMULATOR_EXES = ('fritchii.exe', 'lichii.exe')
-
-
-def game_running(exe_name=''):
-    names = {n.lower() for n in (exe_name, *KNOWN_EMULATOR_EXES) if n}
-    try:
-        out = subprocess.run(['tasklist', '/FO', 'CSV', '/NH'], capture_output=True,
-                             text=True, creationflags=NOWIN, timeout=5).stdout.lower()
-        return any(f'"{n}"' in out for n in names)
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
 def friendly(err):
     e = str(err)
     if 'not connected' in e or 'player 1' in e.lower():
         return 'The game didn\'t accept the input. Make sure your controller is connected as Player 1.'
     if (isinstance(err, (ConnectionError, TimeoutError)) or 'refused' in e.lower() or 'no reply' in e.lower()
             or 'forcibly closed' in e.lower() or 'expecting value' in e.lower()):
-        return 'Lost the connection to the game (was the emulator closed?).'
+        return 'Lost the connection to Longshot. Check that the game is running.'
     if 'steps must be' in e or 'unknown' in e.lower():
-        return 'This emulator build answered but did not accept the input. It may not be a compatible version (see README).'
+        return 'Longshot answered but did not accept the input. Check the Longshot version and the playback log.'
     return 'Something went wrong while playing. Details are in the log (Advanced).'
 
 
@@ -306,6 +314,7 @@ BG, PANEL, INK, GOLD, DIM, GREEN, RED, AMBER = '#17140f', '#231e16', '#efe3c2', 
 class App(tk.Tk):
     def __init__(self, incoming=None, initial_file=None):
         initialize_storage()
+        P.set_instrument(BACKEND.instrument)
         super().__init__()
         self.title(f'{APP_NAME} {__version__}'); self.configure(bg=BG); self.geometry('1000x660'); self.minsize(900, 620)
         try:
@@ -313,13 +322,31 @@ class App(tk.Tk):
         except tk.TclError:
             pass
         self.state = load_state()
+        layout = self.state.get('song_layout')
+        layout = layout if isinstance(layout, dict) else {}
+        window = layout.get('window')
+        if isinstance(window, list) and len(window) == 2 and all(type(n) is int for n in window):
+            width = max(900, min(window[0], self.winfo_screenwidth() - 16))
+            height = max(620, min(window[1], self.winfo_screenheight() - 80))
+            self.geometry(f'{width}x{height}')
+        self.saved_song_divider = layout.get('divider')
+        self.song_widths = layout.get('columns')
+        self.song_widths = self.song_widths if isinstance(self.song_widths, dict) else {}
+        self.auto_filename_width = layout.get('auto_filename') is not False
+        self.column_drag = None
         self.song, self.opts, self.play, self.paused_at, self.prepared = None, None, None, None, None
         self.segs, self.items, self.want_play = [], [], None
+        sort = self.state.get('sort')
+        self.song_sort = None
+        if sort in ('name', 'folder', 'size') and ('sort_descending' in self.state or sort == 'size'):
+            self.song_sort = sort, self.state.get('sort_descending', sort == 'size')
         self.connected, self.view, self.sticky_until, self.compat, self.compat_said = False, 'all', 0, None, None
         self.library_hits = []
         self.incoming = incoming if incoming is not None else queue.Queue()
         self.handoff_pending, self.autoplay_job = None, None
         self.remote_q, self.total, self.pending = queue.Queue(), 0, None
+        self.timeline, self.midi_position = None, 0.0
+        self.seek_frame = None
         if not self.state.get('remote_pin'):
             self.state['remote_pin'] = f'{secrets.randbelow(1000000):06d}'; save_state(self.state)
         if initial_file is None:
@@ -339,6 +366,14 @@ class App(tk.Tk):
         st = ttk.Style(self); st.theme_use('clam')
         st.configure('TProgressbar', troughcolor=PANEL, background=GOLD, bordercolor=PANEL, lightcolor=GOLD, darkcolor=GOLD)
         st.configure('TCombobox', fieldbackground=PANEL, background=PANEL, foreground=INK, arrowcolor=GOLD)
+        st.map('TCombobox', fieldbackground=[('readonly', PANEL)], foreground=[('readonly', INK)],
+               selectbackground=[('readonly', 'focus', GOLD), ('readonly', PANEL)],
+               selectforeground=[('readonly', 'focus', BG), ('readonly', INK)])
+        st.configure('Song.Treeview', background=PANEL, fieldbackground=PANEL, foreground=INK,
+                     rowheight=27, font=('Segoe UI', 11), borderwidth=0)
+        st.map('Song.Treeview', background=[('selected', GOLD)], foreground=[('selected', BG)])
+        st.configure('Song.Treeview.Heading', background=BG, foreground=INK, font=('Segoe UI', 10, 'bold'))
+        st.map('Song.Treeview.Heading', background=[('active', PANEL), ('pressed', PANEL)])
         self.option_add('*TCombobox*Listbox.background', PANEL); self.option_add('*TCombobox*Listbox.foreground', INK)
 
     def btn(self, parent, text, cmd, big=False, color=None):
@@ -351,14 +386,18 @@ class App(tk.Tk):
         top = tk.Frame(self, bg=BG); top.pack(fill='x', padx=18, pady=(14, 6))
         tk.Label(top, text=APP_NAME, bg=BG, fg=GOLD, font=('Georgia', 24, 'bold')).pack(side='left')
         self.status_dot = tk.Label(top, text='●', bg=BG, fg=DIM, font=('Segoe UI', 16)); self.status_dot.pack(side='right')
-        self.status_lbl = tk.Label(top, text='Checking for the game…', bg=BG, fg=INK, font=('Segoe UI', 12))
+        self.status_lbl = tk.Label(top, text='Checking for Longshot…', bg=BG, fg=INK, font=('Segoe UI', 12))
         self.status_lbl.pack(side='right', padx=6)
-        self.start_btn = self.btn(top, 'Start emulator', self.start_game)
 
-        body = tk.Frame(self, bg=BG); body.pack(fill='both', expand=True, padx=18, pady=6)
-        body.columnconfigure(0, weight=3); body.columnconfigure(1, weight=2, minsize=370); body.rowconfigure(0, weight=1)
-        left = tk.Frame(body, bg=BG); left.grid(row=0, column=0, sticky='nsew')
-        right = tk.Frame(body, bg=PANEL); right.grid(row=0, column=1, sticky='nsew', padx=(14, 0))
+        self.panes = tk.PanedWindow(self, orient='horizontal', bg=DIM, borderwidth=0,
+                                    sashwidth=8, sashrelief='flat', sashcursor='sb_h_double_arrow')
+        self.panes.pack(fill='both', expand=True, padx=18, pady=6)
+        left = tk.Frame(self.panes, bg=BG)
+        right = tk.Frame(self.panes, bg=PANEL)
+        self.panes.add(left, width=550, minsize=SONG_PANE_MIN, stretch='always')
+        self.panes.add(right, width=390, minsize=SONG_PANE_MIN, stretch='never')
+        if type(self.saved_song_divider) is int:
+            self.panes.bind('<Configure>', lambda _: self.after_idle(self.restore_song_divider))
         right.bind('<Configure>', self.on_resize_right)
 
         # library side
@@ -375,16 +414,30 @@ class App(tk.Tk):
                           font=('Segoe UI', 10), padx=10, pady=3)
             b.pack(side='left', padx=(0, 6)); self.tab_btns[key] = b
         lf = tk.Frame(left, bg=PANEL); lf.pack(fill='both', expand=True)
-        self.listbox = tk.Listbox(lf, bg=PANEL, fg=INK, selectbackground=GOLD, selectforeground=BG, relief='flat',
-                                  highlightthickness=0, font=('Segoe UI', 13), activestyle='none')
-        sb = tk.Scrollbar(lf, command=self.listbox.yview); self.listbox.config(yscrollcommand=sb.set)
-        self.listbox.pack(side='left', fill='both', expand=True, padx=6, pady=6); sb.pack(side='right', fill='y')
-        self.listbox.bind('<<ListboxSelect>>', lambda _: self.on_select())
-        self.listbox.bind('<Double-Button-1>', lambda _: self.on_play())
+        lf.columnconfigure(0, weight=1)
+        lf.rowconfigure(0, weight=1)
+        self.song_table = ttk.Treeview(lf, columns=('name', 'folder', 'size'), show='headings',
+                                      selectmode='browse', style='Song.Treeview')
+        self.song_table.grid(row=0, column=0, sticky='nsew')
+        vertical = ttk.Scrollbar(lf, command=self.song_table.yview)
+        horizontal = ttk.Scrollbar(lf, orient='horizontal', command=self.song_table.xview)
+        vertical.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
+        self.song_table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        for key, _, default, minimum, anchor in SONG_COLUMNS:
+            saved = self.song_widths.get(key)
+            width = max(minimum, min(saved, 10000)) if type(saved) is int else default
+            self.song_table.column(key, width=width, minwidth=minimum, stretch=False, anchor=anchor)
+            self.song_table.heading(key, anchor=anchor, command=lambda column=key: self.sort_songs(column))
+        self.song_table.bind('<Configure>', self.allocate_song_width)
+        self.song_table.bind('<ButtonPress-1>', self.begin_column_drag)
+        self.song_table.bind('<B1-Motion>', self.drag_column)
+        self.song_table.bind('<ButtonRelease-1>', self.end_column_drag)
+        self.song_table.bind('<<TreeviewSelect>>', lambda _: self.on_select())
+        self.song_table.bind('<Double-Button-1>', self.double_click_song_table)
         brow = tk.Frame(left, bg=BG); brow.pack(fill='x', pady=(6, 0))
         self.fav_btn = self.btn(brow, '☆ Favorite', self.toggle_fav); self.fav_btn.pack(side='left')
         self.btn(brow, 'Open a MIDI file…', self.open_file).pack(side='left', padx=8)
-        self.sort_btn = self.btn(brow, 'Sort: Name', self.toggle_sort); self.sort_btn.pack(side='right')
         self.add_btn = self.btn(brow, 'Add to My songs', self.add_to_songs)
 
         # now-playing side
@@ -405,7 +458,9 @@ class App(tk.Tk):
         row = tk.Frame(right, bg=PANEL); row.pack(fill='x', padx=18)
         self.pause_btn = self.btn(row, '❚❚  Pause', self.on_pause); self.pause_btn.pack(side='left', expand=True, fill='x')
         self.stop_btn = self.btn(row, '■  Stop', self.on_stop); self.stop_btn.pack(side='left', expand=True, fill='x', padx=(8, 0))
-        self.progress = ttk.Progressbar(right, maximum=1000); self.progress.pack(fill='x', padx=18, pady=(14, 2))
+        self.progress = ttk.Progressbar(right, maximum=1000, cursor='hand2')
+        self.progress.pack(fill='x', padx=18, pady=(14, 2))
+        self.progress.bind('<Button-1>', self.on_seek)
         trow = tk.Frame(right, bg=PANEL); trow.pack(fill='x', padx=18)
         self.follow_lbl = tk.Label(trow, text='', bg=PANEL, fg=GOLD, font=('Segoe UI', 10)); self.follow_lbl.pack(side='left')
         self.time_lbl = tk.Label(trow, text='0:00 / 0:00', bg=PANEL, fg=DIM, font=('Segoe UI', 10))
@@ -424,6 +479,65 @@ class App(tk.Tk):
         self.remote_lbl.pack(side='bottom', fill='x', padx=18)
         self.update_buttons()
 
+    # ---------- song table layout
+    def restore_song_divider(self):
+        position = self.saved_song_divider
+        max_left = self.panes.winfo_width() - SONG_PANE_MIN - int(self.panes.cget('sashwidth'))
+        if position is not None and max_left >= SONG_PANE_MIN:
+            self.panes.sash_place(0, max(SONG_PANE_MIN, min(position, max_left)), 0)
+            self.saved_song_divider = None
+            self.panes.unbind('<Configure>')
+
+    def allocate_song_width(self, event):
+        if self.auto_filename_width and self.column_drag is None:
+            other = sum(self.song_table.column(key, 'width') for key in ('folder', 'size'))
+            width = max(SONG_COLUMNS[0][2], event.width - other - 2)
+            self.song_table.column('name', width=width)
+
+    def song_column_boundary(self, event):
+        table = self.song_table
+        if table.identify_region(event.x, event.y) == 'separator':
+            return table.column(table.identify_column(event.x), 'id')
+        return None
+
+    def begin_column_drag(self, event):
+        column = self.song_column_boundary(event)
+        if column:
+            self.column_drag = column, event.x_root, self.song_table.column(column, 'width')
+            return 'break'
+
+    def set_song_column_width(self, column, width):
+        minimum = self.song_table.column(column, 'minwidth')
+        self.song_table.column(column, width=max(minimum, min(width, 10000)))
+        if column == 'name':
+            self.auto_filename_width = False
+
+    def drag_column(self, event):
+        if self.column_drag is not None:
+            column, start, width = self.column_drag
+            if event.x_root != start:
+                self.set_song_column_width(column, width + event.x_root - start)
+            return 'break'
+
+    def end_column_drag(self, event):
+        if self.column_drag is not None:
+            self.column_drag = None
+            return 'break'
+
+    def double_click_song_table(self, event):
+        column = self.song_column_boundary(event)
+        if column:
+            self.column_drag = None
+            table = self.song_table
+            style = ttk.Style(self)
+            row_font = font.Font(self, font=style.lookup('Song.Treeview', 'font'))
+            header_font = font.Font(self, font=style.lookup('Song.Treeview.Heading', 'font'))
+            header = header_font.measure(table.heading(column, 'text'))
+            widest = max((row_font.measure(str(table.set(row, column))) for row in table.get_children()), default=0)
+            self.set_song_column_width(column, max(header, widest) + 22)
+            return 'break'
+        self.play_selected_row(event)
+
     # ---------- song list
     def my_songs(self):
         try:
@@ -435,9 +549,12 @@ class App(tk.Tk):
     def set_view(self, key):
         self.view = key; self.refresh_list()
 
-    def toggle_sort(self):
-        self.state['sort'] = 'name' if self.state.get('sort') == 'size' else 'size'
-        save_state(self.state); self.refresh_list()
+    def sort_songs(self, column):
+        descending = not self.song_sort[1] if self.song_sort and self.song_sort[0] == column else column == 'size'
+        self.song_sort = column, descending
+        self.state.update(sort=column, sort_descending=descending)
+        save_state(self.state)
+        self.refresh_list()
 
     def refresh_list(self):
         for k, b in self.tab_btns.items():
@@ -453,16 +570,31 @@ class App(tk.Tk):
             files = self.library_hits
         if q and self.view != 'lib':
             files = [f for f in files if all(w in f.stem.lower() for w in q.split())]
-        by_size = self.state.get('sort') == 'size'
-        if by_size:
-            files = sorted(files, key=lambda f: -fsize(f))
-        self.sort_btn.config(text='Sort: Size' if by_size else 'Sort: Name')
+        files = list(dict.fromkeys(files))
+        sizes = {path: fsize(path) for path in files}
+        if self.song_sort:
+            column, descending = self.song_sort
+            key = {'name': lambda path: path.name.casefold(),
+                   'folder': lambda path: (path.parent.name.casefold(), path.name.casefold()),
+                   'size': sizes.__getitem__}[column]
+            files.sort(key=key, reverse=descending)
+        for column, label, _, _, _ in SONG_COLUMNS:
+            if self.song_sort and self.song_sort[0] == column:
+                label += ' ▼' if self.song_sort[1] else ' ▲'
+            self.song_table.heading(column, text=label)
+        selected = self.selected_path()
         self.items = files
-        self.listbox.delete(0, 'end')
-        for f in files:
-            star = '★ ' if str(f) in self.state['favorites'] else '   '
-            extra = (f'   ·  {kb(fsize(f))}' if by_size else '') + (f'   ·  {f.parent.name}' if self.view == 'lib' else '')
-            self.listbox.insert('end', star + f.stem + extra)
+        self.song_table.delete(*self.song_table.get_children())
+        favorites = set(self.state['favorites'])
+        for path in files:
+            size = sizes[path]
+            name = ('★ ' if str(path) in favorites else '') + path.name
+            self.song_table.insert('', 'end', iid=str(path),
+                                   values=(name, path.parent.name, kb(size) if size >= 1024 else f'{size:,} B'))
+        if selected in sizes:
+            self.song_table.selection_set(str(selected))
+            self.song_table.focus(str(selected))
+            self.song_table.see(str(selected))
         if self.view == 'lib':
             self.add_btn.pack(side='left')
         else:
@@ -486,10 +618,14 @@ class App(tk.Tk):
         try:
             es = find_everything()
             if es:
-                out = subprocess.run([es, '-path', lib, '-n', str(limit), 'ext:mid;midi', *q.split()], capture_output=True,
-                                     text=True, encoding='utf-8', errors='replace', creationflags=NOWIN, timeout=20).stdout
-                files = [Path(l.strip()) for l in out.splitlines() if l.strip()]
-                if files or not out.strip():
+                try:
+                    search = subprocess.run([es, '-path', lib, '-n', str(limit), 'ext:mid;midi;kar', *q.split()],
+                                            capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                            creationflags=NOWIN, timeout=20)
+                except (OSError, subprocess.TimeoutExpired):
+                    search = None
+                if search is not None and search.returncode == 0:
+                    files = [Path(line.strip()) for line in search.stdout.splitlines() if line.strip()]
                     return self._dedupe(files, limit), None
             if getattr(self, 'lib_index', None) is None or self.lib_index[0] != lib:
                 idx = []
@@ -523,48 +659,73 @@ class App(tk.Tk):
                          if hits else 'Nothing in your library matched that.'))
 
     def selected_path(self):
-        sel = self.listbox.curselection()
-        return self.items[sel[0]] if sel and sel[0] < len(self.items) else None
+        selected = self.song_table.selection()
+        return Path(selected[0]) if selected else None
 
     def on_select(self):
-        p = self.selected_path()
-        if p:
-            self.load_song(p)
+        path = self.selected_path()
+        if path and path != self.pending:
+            self.load_song(path)
+
+    def play_selected_row(self, event):
+        if self.play or self.song_table.identify_region(event.x, event.y) != 'cell':
+            return
+        row = self.song_table.identify_row(event.y)
+        if not row:
+            return
+        path = Path(row)
+        if self.song and self.song['path'] == path:
+            self.on_play()
+        elif self.pending == path:
+            self.want_play = path
+        else:
+            self.load_song(path, autoplay=True)
 
     def load_song(self, p, autoplay=False):
         if self.play:
             self.say('Stop the current song first, then pick the next one.'); return
+        self.cancel_autoplay()
         self.pending = p
         if autoplay:
             self.want_play = p
-        if p in self.items:
-            i = self.items.index(p); self.listbox.selection_clear(0, 'end'); self.listbox.selection_set(i); self.listbox.see(i)
+        row = str(p)
+        if self.song_table.exists(row):
+            self.song_table.selection_set(row)
+            self.song_table.focus(row)
+            self.song_table.see(row)
         self.title_lbl.config(text=p.stem); self.info_lbl.config(text='Reading the song…'); self.warn_lbl.config(text='')
         self.song, self.prepared = None, None
+        self.timeline = None
+        self.paused_at = self.pause_frame = self.seek_frame = None
+        self.set_progress(0)
+        self.update_buttons()
         self.fav_btn.config(text='★ Favorite' if str(p) in self.state['favorites'] else '☆ Favorite')
 
         def work():
             try:
                 song = analyze(p)
-                opts = {'track': song['auto'], 'tune': 'tuned', 'legato': 'auto', 'vibrato': 0.0, 'speed': 1.0,
-                        'transpose': song['defaults'].get('transpose'), 'start': float(song['defaults'].get('start', 0.0)),
-                        'fill': song['defaults'].get('fill'),
-                        'mode': song['defaults'].get('mode', 'part' if song['tagged'] is not None else 'smart')}
-                steps, total, warn, segs = arrange(song, opts)
-                self.after(0, self.song_ready, p, song, opts, (steps, segs), total, warn, None)
+                defaults = song['defaults']
+                opts = {'track': song['auto'], 'tune': defaults.get('tune', 'tuned'),
+                        'legato': defaults.get('legato', 'auto'), 'vibrato': float(defaults.get('vibrato', 0.0)),
+                        'speed': float(defaults.get('speed', 1.0)), 'transpose': defaults.get('transpose'),
+                        'start': float(defaults.get('start', 0.0)), 'fill': defaults.get('fill'),
+                        'mode': defaults.get('mode', 'part' if song['tagged'] is not None else 'smart')}
+                arrangement = arrange(song, opts)
+                self.after(0, self.song_ready, p, song, opts, arrangement, None)
             except Exception as e:  # noqa: BLE001
                 log(f'analyze {p}: ' + ''.join(traceback.format_exception(e)))
-                self.after(0, self.song_ready, p, None, None, None, 0, [], e)
+                self.after(0, self.song_ready, p, None, None, None, e)
         threading.Thread(target=work, daemon=True).start()
 
-    def song_ready(self, p, song, opts, steps, total, warn, err):
+    def song_ready(self, p, song, opts, arrangement, err):
         if self.pending != p:
             return
         if err:
             self.info_lbl.config(text=''); self.warn_lbl.config(text=f'This file can\'t be played: {err}' if isinstance(err, ValueError)
                                                                 else 'This file can\'t be played (it may be damaged).')
             self.update_buttons(); return
-        steps, self.segs = steps
+        steps, total, warn, self.segs, self.timeline = arrangement
+        self.seek_frame = None
         self.song, self.opts, self.prepared, self.paused_at, self.total = song, opts, (steps, total), None, total
         row = next((r for r in song['rows'] if r[0] == opts['track']), None)
         if opts.get('mode') == 'smart':
@@ -574,9 +735,10 @@ class App(tk.Tk):
             part = f'melody from track {opts["track"]}' + (f' "{row[1]}"' if row and row[1] != '-' else '')
         self.mode_var.set(opts.get('mode', 'smart'))
         nr = len(song["rows"])
-        self.info_lbl.config(text=f'{fmt(total / FPS)}  ·  {part}  ·  {nr} part{"s" if nr != 1 else ""} in this MIDI')
+        self.info_lbl.config(text=f'{fmt(self.timeline.duration)}  ·  {part}  ·  {nr} part{"s" if nr != 1 else ""} in this MIDI')
         self.warn_lbl.config(text='\n'.join(warn))
-        self.progress['value'] = 0; self.time_lbl.config(text=f'0:00 / {fmt(total / FPS)}'); self.follow_lbl.config(text='')
+        self.set_progress(self.timeline.start)
+        self.follow_lbl.config(text='')
         self.update_buttons()
         if getattr(self, 'want_play', None) == p:
             self.want_play = None; self.schedule_autoplay(800, self.on_play)
@@ -596,14 +758,17 @@ class App(tk.Tk):
 
         self.autoplay_job = self.after(delay, run)
 
-    def reprepare(self):
+    def reprepare(self, opts=None):
         if not self.song:
-            return
+            return False
+        opts = self.opts if opts is None else opts
         try:
-            steps, total, warn, segs = arrange(self.song, self.opts)
-            self.song_ready(self.song['path'], self.song, self.opts, (steps, segs), total, warn, None)
+            arrangement = arrange(self.song, opts)
         except Exception as e:  # noqa: BLE001
             self.warn_lbl.config(text=f'Those settings don\'t work for this song: {e}')
+            return False
+        self.song_ready(self.song['path'], self.song, opts, arrangement, None)
+        return True
 
     # ---------- favorites / files
     def toggle_fav(self):
@@ -619,8 +784,9 @@ class App(tk.Tk):
         f = filedialog.askopenfilename(title='Open a MIDI file', initialdir=self.state['library'],
                                        filetypes=[('MIDI files', '*.mid *.midi *.kar')])
         if f:
-            self.library_hits = [Path(f)]; self.view = 'lib'; self.refresh_list()
-            self.listbox.selection_set(0); self.on_select()
+            path = Path(f)
+            self.library_hits = [path]; self.view = 'lib'; self.refresh_list()
+            self.load_song(path)
 
     def drain_handoffs(self):
         if self.handoff_pending is None:
@@ -682,11 +848,13 @@ class App(tk.Tk):
         if not self.connected:
             if self.compat is not None and (self.compat.state == 'incompatible' or self.compat.access_denied):
                 self.say(self.compat.message); return
-            self.say('The game isn\'t connected yet. Start it and wait for the connection status to update.'); return
+            self.say('Start the game through Longshot with its control bridge enabled, then wait for the connection.'); return
         steps, total = self.prepared
-        pf = getattr(self, 'pause_frame', None) if self.paused_at is not None else None
-        self.paused_at, self.pause_frame = None, None
-        self.chunks = resume_chunks(steps, pf) if pf else split_chunks(steps)
+        frame = self.seek_frame
+        if frame is None and self.paused_at is not None:
+            frame = self.pause_frame
+        self.paused_at = self.pause_frame = self.seek_frame = None
+        self.chunks = resume_chunks(steps, frame) if frame is not None else split_chunks(steps)
         self.total = total
         self.play = Playback(self.chunks, 0, self); self.play.start()
         p = str(self.song['path'])
@@ -703,15 +871,40 @@ class App(tk.Tk):
                 self.on_pause()
             elif key == 'down':
                 self.on_stop()
+        elif self.seek_frame is not None:
+            if key == 'up':
+                self.say('Take out the Ocarina and press Play in the app to start from the chosen point.')
+            elif key in ('down', 'left', 'right'):
+                self.on_stop()
         elif self.paused_at is not None:
             if key == 'up':
                 self.on_pause()
             elif key == 'down':
                 self.on_stop()
             elif key in ('left', 'right'):
-                self.paused_at = None; self.progress['value'] = 0; self.update_buttons()
-                self.set_status('Checking for the game…', DIM)
+                self.paused_at = None
+                self.set_progress(self.timeline.start)
+                self.update_buttons()
+                self.set_status('Checking for Longshot…', DIM)
                 self.say('You left the Ocarina, so the paused song was dropped. Take it out and press Play.')
+
+    def on_seek(self, event):
+        if not self.prepared:
+            return
+        if self.play:
+            self.say('Pause first, then click the bar to jump.')
+            return
+        self.cancel_autoplay()
+        timeline = self.timeline
+        fraction = min(1.0, max(0.0, event.x / max(1, self.progress.winfo_width())))
+        position = fraction * timeline.duration
+        frame = round((position - timeline.first_note) / timeline.seconds_per_frame)
+        last_frame = max(0, round((timeline.duration - timeline.first_note) / timeline.seconds_per_frame) - 1)
+        self.seek_frame = min(max(0, frame), last_frame, self.prepared[1] - 1)
+        self.paused_at = self.pause_frame = None
+        self.set_progress(timeline.position(self.seek_frame))
+        self.update_buttons()
+        self.say(f'Ready to play from {fmt(self.midi_position)}. Take out the Ocarina and press Play.')
 
     def on_pause(self):
         if self.play:
@@ -722,12 +915,15 @@ class App(tk.Tk):
             self.on_play()
 
     def on_stop(self):
+        self.cancel_autoplay()
         if self.play:
+            self.play.pause_req = False
             self.play.stop()
-        self.paused_at = None
+        self.paused_at = self.pause_frame = self.seek_frame = None
         if not self.play:
-            release_all(); self.progress['value'] = 0
-            self.set_status('Checking for the game…', DIM)
+            release_all()
+            self.set_progress(self.timeline.start if self.timeline else 0)
+            self.set_status('Checking for Longshot…', DIM)
             self.update_buttons()
         self.say('Stopped. All buttons released.')
 
@@ -741,21 +937,25 @@ class App(tk.Tk):
             log(f'playback log failed: {e}')
         if self.handoff_pending is not None:
             path, self.handoff_pending = self.handoff_pending, None
-            self.set_status('Checking for the game…', DIM)
+            self.set_status('Checking for Longshot…', DIM)
             self.show_handoff_file(path)
             return
         if getattr(pb, 'pause_req', False) and not pb.error:
             self.paused_at = pb.i
+            if self.pause_frame is not None:
+                self.set_progress(self.timeline.position(self.pause_frame))
             self.set_status('Paused', AMBER); self.say('Paused. Press Resume or D-pad up to continue from the last phrase.')
         elif pb.error:
             self.set_status('Error', RED); self.say(friendly(pb.error))
         elif pb.watch and pb.watch.tripped:
+            self.set_progress(self.timeline.start)
             self.set_status('Stopped', AMBER)
             self.say(f'Stopped: you used {pb.watch.tripped}. Take the Ocarina out again, then press Play.')
         elif pb.halt:
-            self.set_status('Game connected', GREEN)
+            self.set_progress(self.timeline.start)
+            self.set_status('Longshot connected', GREEN)
         else:
-            self.progress['value'] = 1000
+            self.set_progress(self.timeline.duration)
             self.set_status('Finished', GREEN); self.say('Finished! Pick another song or press Play again.')
             if self.auto_next.get():
                 self.schedule_autoplay(1500, self.play_next)
@@ -791,12 +991,17 @@ class App(tk.Tk):
         out.write_text('\n'.join(lines), encoding='utf-8')
         log(f'playback log written: {out}')
 
+    def set_progress(self, position):
+        duration = self.timeline.duration if self.timeline else 0.0
+        self.midi_position = position
+        self.progress['value'] = 1000 * position / duration if duration else 0
+        self.time_lbl.config(text=f'{fmt(position)} / {fmt(duration)}')
+
     def tick(self):
         if self.play:
             pos = self.play.position()
             if pos is not None and self.total:
-                self.progress['value'] = 1000 * pos / self.total
-                self.time_lbl.config(text=f'{fmt(pos / FPS)} / {fmt(self.total / FPS)}')
+                self.set_progress(self.timeline.position(pos))
                 k = next((k for f, k in reversed(self.segs) if f <= pos), self.segs[0][1] if self.segs else None)
                 if k is not None and self.opts.get('mode') == 'smart':
                     nm = self.song['tracks'][k]['name'] or f'track {k}'
@@ -805,11 +1010,14 @@ class App(tk.Tk):
 
     def update_buttons(self):
         playing, ready = self.play is not None, self.prepared is not None
-        self.play_btn.config(state='normal' if ready and not playing else 'disabled',
-                             text='▶  RESUME' if self.paused_at is not None else '▶  PLAY')
-        self.pause_btn.config(state='normal' if playing or self.paused_at is not None else 'disabled',
-                              text='▶  Resume' if self.paused_at is not None else '❚❚  Pause')
-        self.stop_btn.config(state='normal' if playing or self.paused_at is not None else 'disabled')
+        paused = self.paused_at is not None
+        play_text = '▶  RESUME' if paused else '▶  PLAY'
+        if self.seek_frame is not None:
+            play_text = f'▶  PLAY FROM {fmt(self.midi_position)}'
+        self.play_btn.config(state='normal' if ready and not playing else 'disabled', text=play_text)
+        self.pause_btn.config(state='normal' if playing or paused else 'disabled',
+                              text='▶  Resume' if paused else '❚❚  Pause')
+        self.stop_btn.config(state='normal' if playing or paused or self.seek_frame is not None else 'disabled')
 
     # ---------- connection
     def poll_status(self):
@@ -817,21 +1025,14 @@ class App(tk.Tk):
             self.after(2000, self.poll_status); return
 
         def work():
-            global BACKEND
             try:
-                backend, info = B.detect()          # Fritchii (TCP) or Longshot (named pipe): whichever answers
+                info = BACKEND.probe()
             except Exception as e:                  # noqa: BLE001 - retry even if a probe raises unexpectedly
                 log(f'connection probe failed: {e}')
                 self.after(2500, self.poll_status)
                 return
-            if backend is not BACKEND and info.state != 'offline':
-                if not self.play and self.paused_at is None:
-                    BACKEND = backend
-                    log(f'connection: {backend.display}')
-                else:
-                    info = BACKEND.probe()
             issues = []
-            if info.usable and hasattr(BACKEND, 'preflight'):
+            if info.usable:
                 try:
                     issues = BACKEND.preflight()        # read-only setup check (Longshot: note rows, Ocarina controls)
                 except Exception as e:                  # noqa: BLE001 - a failed check must never block playing
@@ -851,63 +1052,24 @@ class App(tk.Tk):
                 log('setup: all checks passed')
         if info.usable and info.fps:
             self.set_game_fps(float(info.fps))
-        if info.usable:
-            self.set_instrument(getattr(BACKEND, 'instrument', 'fritchii'))
         if not self.play and self.paused_at is None and time.time() > self.sticky_until:
             if info.usable and issues:
-                self.set_status(f'Connected: {info.build or "game"} - fix setup ({len(issues)})', AMBER)
+                self.set_status(f'Connected: {info.build or "Longshot"} - fix setup ({len(issues)})', AMBER)
             elif info.state == 'verified':
-                self.set_status('Game connected', GREEN)
+                self.set_status('Longshot connected', GREEN)
             elif info.state == 'untested':
-                self.set_status(f'Connected: {info.build or "unknown emulator"} (untested)', AMBER)
+                self.set_status(f'Connected: {info.build or "Longshot"} (untested)', AMBER)
             elif info.state == 'incompatible':
-                self.set_status('Incompatible emulator', RED)
+                self.set_status('Incompatible Longshot bridge', RED)
             elif info.access_denied:
                 self.set_status('Longshot bridge access denied', AMBER)
             else:
-                self.set_status('Game not running', DIM)
-            message = info.message if info.state in ('untested', 'incompatible') or info.access_denied else None
+                self.set_status('Longshot bridge not connected', DIM)
+            message = info.message if not info.usable or info.state == 'untested' else None
             if self.compat_said != message:
                 self.compat_said = message
                 if message:
                     self.say(message); log('connection status: ' + message)
-        can_start = self.can_start_emulator()
-        self.start_btn.config(state='normal' if can_start else 'disabled')
-        if can_start and not self.start_btn.winfo_manager():
-            self.start_btn.pack(side='right', padx=10)
-        elif not can_start and self.start_btn.winfo_manager():
-            self.start_btn.pack_forget()
-
-    def can_start_emulator(self):
-        return self.compat is not None and self.compat.state == 'offline' and not self.compat.access_denied
-
-    def start_game(self):
-        if not self.can_start_emulator():
-            return
-        exe = self.state.get('emulator') or ''
-        if not exe or not Path(exe).is_file():
-            exe = filedialog.askopenfilename(title='Choose a Fritchii or Lichii executable',
-                                             filetypes=[('Programs', '*.exe')])
-            if not exe:
-                return
-            self.state['emulator'] = exe; save_state(self.state)
-            if not self.state.get('game'):
-                g = filedialog.askopenfilename(title='Optional: pick your Ocarina of Time game file (Cancel to choose it in the emulator)',
-                                               filetypes=[('Game files', '*.nup *.nsp *.xci *.nca'), ('All files', '*.*')])
-                self.state['game'] = g or ''; save_state(self.state)
-        if game_running(Path(exe).name):
-            self.say('The emulator is already running. If it was started without MIDI of Time, close it and press Start emulator.')
-            return
-        launch = BACKEND.launch_env or B.BACKENDS[0].launch_env    # Longshot is started from its own launcher
-        env = dict(os.environ); env[launch[0]] = launch[1]   # only for this emulator process
-        args = [exe] + (['-g', self.state['game']] if self.state.get('game') and Path(self.state['game']).is_file() else [])
-        try:
-            subprocess.Popen(args, cwd=str(Path(exe).parent), env=env)
-            self.say('Starting the emulator with the debug link on. Load your save, then take out the Ocarina.')
-            log(f'start game: {Path(exe).name} (game file set: {bool(self.state.get("game"))})')
-        except OSError as e:
-            log(f'start game failed: {e}'); self.say('Couldn\'t start the emulator. Check its location in Advanced.')
-
     def set_game_fps(self, fps):
         global FPS
         new = 60.0 if fps > 45 else 30.0
@@ -916,19 +1078,12 @@ class App(tk.Tk):
             if self.song:
                 self.paused_at = None; self.reprepare()
 
-    def set_instrument(self, name):
-        """Use the connected game's measured stick table and breath limit (engine.INSTRUMENTS)."""
-        if not self.play and self.paused_at is None and P.set_instrument(name):
-            log(f'instrument profile: {name}')
-            if self.song:
-                self.reprepare()
-
     # ---------- advanced
     def open_advanced(self):
         w = tk.Toplevel(self); w.title('Advanced'); w.configure(bg=PANEL); w.geometry('560x600'); w.transient(self)
         def lab(t): tk.Label(w, text=t, bg=PANEL, fg=INK, font=('Segoe UI', 10)).pack(anchor='w', padx=16, pady=(10, 2))
         if self.song and not self.play:
-            o = self.opts
+            song, o = self.song, self.opts
             lab('Main part (Single part plays only this; Smart prefers it)')
             names = [f'{r[0]}: {r[1]}  ({r[2]} notes, {P.nn(r[3])}-{P.nn(r[4])})' + ('  drums' if r[7] else '') for r in self.song['rows']]
             trk = ttk.Combobox(w, values=names, state='readonly', width=60)
@@ -947,21 +1102,44 @@ class App(tk.Tk):
             lab('Start at (seconds into the MIDI)'); stt = tk.Entry(w, bg=BG, fg=INK, insertbackground=INK, width=8); stt.insert(0, str(o['start'])); stt.pack(anchor='w', padx=16)
 
             def apply(save=False):
-                try:
-                    o.update(fill=None if fil.current() <= 0 else self.song['rows'][fil.current() - 1][0])
-                    o.update(track=self.song['rows'][trk.current()][0], tune=tune.get(), legato=leg.get(), vibrato=float(vib.get()),
-                             speed=float(spd.get()), transpose=int(tp.get()) if tp.get().strip() else None, start=float(stt.get() or 0))
-                except ValueError:
+                if self.song is not song or self.play:
+                    self.say('Stop playback and reopen Advanced for the selected song.')
                     return
-                self.paused_at = None; self.reprepare()
-                if save and self.song['path'].parent == MIDI_DIR:
-                    side = {'track': o['track']}
-                    if o['transpose'] is not None: side['transpose'] = o['transpose']
-                    if o['start']: side['start'] = o['start']
-                    if o.get('fill') is not None: side['fill'] = o['fill']
-                    side['mode'] = o.get('mode', 'smart')
-                    (MIDI_DIR / (self.song['path'].stem + '.ocarina.json')).write_text(json.dumps(side))
+                if save and song['path'].parent != MIDI_DIR:
+                    self.say('Add the MIDI to My songs before saving defaults.')
+                    return
+                try:
+                    pending = dict(self.opts, fill=None if fil.current() <= 0 else song['rows'][fil.current() - 1][0],
+                                   track=song['rows'][trk.current()][0], tune=tune.get(), legato=leg.get(),
+                                   vibrato=float(vib.get()), speed=float(spd.get()),
+                                   transpose=int(tp.get()) if tp.get().strip() else None, start=float(stt.get() or 0))
+                except ValueError:
+                    self.say('Enter a whole number for transpose and seconds for the start point.')
+                    return
+                if not 0 <= pending['start'] < float('inf'):
+                    self.say('Enter a finite start point of zero seconds or more.')
+                    return
+                if not self.reprepare(pending) or not save:
+                    return
+                destination = song['path'].with_suffix('.ocarina.json')
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=destination.parent,
+                                                     suffix='.tmp', delete=False) as output:
+                        temporary = Path(output.name)
+                        json.dump(pending, output)
+                    temporary.replace(destination)
+                except OSError as exc:
+                    log(f'song defaults save failed: {exc}')
+                    self.say('Settings applied, but the song defaults could not be saved.')
+                else:
                     self.say('Saved as this song\'s default.')
+                finally:
+                    if temporary is not None and temporary.exists():
+                        try:
+                            temporary.unlink()
+                        except OSError as exc:
+                            log(f'could not remove temporary song defaults: {exc}')
             r = tk.Frame(w, bg=PANEL); r.pack(fill='x', padx=16, pady=14)
             self.btn(r, 'Apply', apply, color=GOLD).pack(side='left')
             self.btn(r, 'Save as this song\'s default', lambda: apply(True)).pack(side='left', padx=8)
@@ -973,7 +1151,9 @@ class App(tk.Tk):
         self.btn(r2, 'Settings…', self.open_settings).pack(side='right')
 
     def open_settings(self):
-        w = tk.Toplevel(self); w.title('Settings'); w.configure(bg=PANEL); w.geometry('620x430'); w.transient(self)
+        w = tk.Toplevel(self); w.title('Settings'); w.configure(bg=PANEL); w.geometry('620x235'); w.transient(self)
+        tk.Label(w, text='Start the game through Longshot with its control bridge enabled.',
+                 bg=PANEL, fg=DIM).pack(anchor='w', padx=16, pady=(12, 0))
         rows = {}
 
         def row(label, key, pick):
@@ -982,10 +1162,6 @@ class App(tk.Tk):
             v = tk.StringVar(value=self.state.get(key, '')); rows[key] = v
             tk.Entry(f, textvariable=v, bg=BG, fg=INK, insertbackground=INK, relief='flat').pack(side='left', fill='x', expand=True, ipady=4)
             self.btn(f, 'Browse…', lambda: v.set(pick() or v.get())).pack(side='left', padx=(8, 0))
-        row('Emulator program (with the NX2 debug server: fritchii.exe for Fritchii v6, lichii.exe for v5)', 'emulator',
-            lambda: filedialog.askopenfilename(filetypes=[('Programs', '*.exe')]))
-        row('Game file (optional)', 'game', lambda: filedialog.askopenfilename(
-            filetypes=[('Game files', '*.nup *.nsp *.xci *.nca'), ('All files', '*.*')]))
         row('Your MIDI folder (for "Search MIDI folder")', 'library', lambda: filedialog.askdirectory())
         rem = tk.BooleanVar(value=self.state.get('remote', False))
         tk.Checkbutton(w, text='Phone remote on this home network (restart MIDI of Time to apply)', variable=rem,
@@ -1007,7 +1183,8 @@ class App(tk.Tk):
 
     def on_mode(self):
         if self.song and not self.play and self.opts:
-            self.opts['mode'] = self.mode_var.get(); self.paused_at = None; self.reprepare()
+            if not self.reprepare(dict(self.opts, mode=self.mode_var.get())):
+                self.mode_var.set(self.opts['mode'])
 
     def play_next(self):
         cur = self.song['path'] if self.song else None
@@ -1042,14 +1219,11 @@ class App(tk.Tk):
 
     def remote_state(self):
         colors = {GREEN: 'green', GOLD: 'gold', AMBER: 'amber', RED: 'red', DIM: 'dim'}
-        pos = 0
-        if self.play and self.play.position() is not None:
-            pos = self.play.position() / FPS
         favs = self.state['favorites']
         return {'status': self.status_lbl.cget('text'), 'color': colors.get(self.status_dot.cget('fg'), 'dim'),
                 'title': self.title_lbl.cget('text'), 'info': self.info_lbl.cget('text'), 'warn': self.warn_lbl.cget('text'),
                 'message': self.msg_lbl.cget('text'), 'following': self.follow_lbl.cget('text') if self.play else '',
-                'pos': pos, 'total': self.total / FPS if self.prepared else 0,
+                'pos': self.midi_position, 'total': self.timeline.duration if self.timeline else 0,
                 'can_play': bool(self.prepared) and not self.play, 'resume': self.paused_at is not None,
                 'mode': (self.opts or {}).get('mode', 'smart'), 'path': str(self.song['path']) if self.song else None,
                 'songs_rev': f'{len(self.my_songs())}-{len(favs)}-{"|".join(self.state["recent"][:1])}'}
@@ -1109,6 +1283,14 @@ class App(tk.Tk):
         if self.play:
             self.play.stop(); time.sleep(0.2)
         release_all() if self.connected else None
+        if self.winfo_width() >= 900 and self.winfo_height() >= 620:
+            self.state['song_layout'] = {
+                'window': [self.winfo_width(), self.winfo_height()],
+                'divider': self.panes.sash_coord(0)[0],
+                'columns': {key: self.song_table.column(key, 'width') for key, _, _, _, _ in SONG_COLUMNS},
+                'auto_filename': self.auto_filename_width,
+            }
+            save_state(self.state)
         self.destroy()
 
 

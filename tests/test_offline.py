@@ -160,7 +160,7 @@ check('no XInput controller: kill switch reports off', not W.Watch(lambda x: 0).
 # 10. resume continues from the paused note, not the start of the piece
 import importlib.util as _iu, re as _re
 _src = (ROOT / 'src' / 'midi_of_time' / 'app.py').read_text(encoding='utf-8')
-_ns = {'CHUNK_MIN_FRAMES': 240}
+_ns = {'CHUNK_MIN_FRAMES': 240, 'BACKEND': B.LongshotBridge()}
 for _fn in ('resume_chunks', 'split_chunks'):
     exec(_re.search(r'^def %s\(.*?(?=^\S)' % _fn, _src, _re.S | _re.M).group(0), _ns)
 _steps = [{'buttons': ['A'] if i % 2 == 0 else [], 'frames': 30} for i in range(40)]
@@ -337,6 +337,128 @@ check('instrument: unknown profile is ignored', _E.set_instrument('nope') is Fal
 _E.set_instrument('fritchii')
 check('instrument: back to Fritchii restores its table', _E.cents_to_y(88) == 0.5 and abs(_E.BREATH_S - 6.3) < 1e-9)
 check('instrument: backends name their profile', B.LongshotBridge.instrument == 'longshot' and B.NX2DebugServer.instrument == 'fritchii')
+
+# 16. The shipped desktop app binds only the Longshot bridge and keeps safe defaults.
+from midi_of_time import app as A
+check('desktop: Longshot is the sole playback backend', isinstance(A.BACKEND, B.LongshotBridge))
+check('desktop: launch fields are absent from first-run defaults', not {'emulator', 'game'} & A.DEFAULT_STATE.keys())
+check('desktop: phone remote and autoplay default to off', not A.DEFAULT_STATE['remote'] and not A.DEFAULT_STATE['auto_next'])
+chunks = A.split_chunks([{'buttons': ['A'], 'frames': 1}] * 251)
+check('desktop: dense phrases obey the Longshot sequence limit', [len(steps) for _, steps in chunks] == [240, 11])
+
+# A stale Everything installation must not hide files from the built-in search.
+from unittest.mock import patch
+with tempfile.TemporaryDirectory() as temp:
+    midi = Path(temp) / 'Only fixture.kar'
+    midi.write_bytes(P.make_demo())
+    shell = types.SimpleNamespace(state={'library': temp}, _dedupe=A.App._dedupe)
+    with patch.object(A, 'find_everything', return_value='es.exe'), patch.object(A.subprocess, 'run') as run:
+        run.return_value = types.SimpleNamespace(returncode=8, stdout='')
+        check('search: Everything IPC failure falls back to local MIDI files',
+              A.App.library_search(shell, 'only fixture') == ([midi], None))
+        run.side_effect = A.subprocess.TimeoutExpired('es.exe', 20)
+        check('search: Everything timeout falls back to local MIDI files',
+              A.App.library_search(shell, 'only fixture') == ([midi], None))
+        run.side_effect = None
+        run.return_value = types.SimpleNamespace(returncode=0, stdout='')
+        check('search: successful zero hits are not replaced by a full scan',
+              A.App.library_search(shell, 'only fixture') == ([], None))
+
+# Start at uses timestamps in the full MIDI while playback stays frame-relative.
+timeline_song = {
+    'div': 480, 'tempos': [(0, 500000)],
+    'tracks': [{'notes': [(0, 960, 74, 0), (29760, 58560, 77, 0)], 'bends': [], 'mods': []}],
+}
+timeline_opts = {'track': 0, 'tune': 'tuned', 'legato': 'auto', 'vibrato': 0, 'speed': 1,
+                 'transpose': None, 'start': 0, 'mode': 'part'}
+full = A.arrange(timeline_song, timeline_opts)[-1]
+_, frames, _, _, seek = A.arrange(timeline_song, dict(timeline_opts, start=30))
+check('timeline: Start at keeps the full track duration and the requested seek point',
+      full.duration == seek.duration == 61 and seek.start == 30 and seek.first_note == 31)
+check('timeline: frame zero plays the next note and completion reaches the full duration',
+      seek.position(0) == 31 and seek.position(frames) == 61 and seek.position(frames + 100) == 61)
+_, fast_frames, _, _, fast = A.arrange(timeline_song, dict(timeline_opts, start=30, speed=2))
+check('timeline: speed changes playback frames without changing MIDI timestamps',
+      fast.duration == 61 and fast_frames < frames and fast.position(fast_frames) == 61 and fast.position(60) == 33)
+labels = []
+class TimelineLabel:
+    def config(self, *, text):
+        labels.append(text)
+timeline_ui = types.SimpleNamespace(timeline=seek, progress={}, time_lbl=TimelineLabel())
+A.App.set_progress(timeline_ui, seek.start)
+check('timeline: seek updates both the display and the proportional bar',
+      labels[-1] == '0:30 / 1:01' and abs(timeline_ui.progress['value'] - 1000 * 30 / 61) < .01)
+A.App.set_progress(timeline_ui, seek.position(600))
+check('timeline: playback elapsed frames map to the original MIDI position',
+      labels[-1] == '0:41 / 1:01' and timeline_ui.midi_position == 41)
+
+# Click-to-jump shares resume_chunks without treating a click as a paused performance.
+class TestControl(dict):
+    def config(self, **values):
+        self.update(values)
+
+    def winfo_width(self):
+        return 610
+
+class SeekPlayer:
+    on_seek = A.App.on_seek
+    update_buttons = A.App.update_buttons
+    set_progress = A.App.set_progress
+    on_stop = A.App.on_stop
+    pad_key = A.App.pad_key
+    on_play = A.App.on_play
+
+    def __init__(self):
+        self.timeline = seek
+        self.prepared = ([{'buttons': ['A'], 'frames': 60}, {'buttons': ['B'], 'frames': 1740}], 1800)
+        self.play = self.seek_frame = self.paused_at = self.pause_frame = None
+        self.play_btn, self.pause_btn, self.stop_btn = (TestControl() for _ in range(3))
+        self.progress, self.time_lbl = TestControl(), TestControl()
+        self.song, self.state = {'path': 'fixture.mid'}, {'recent': []}
+        self.connected = True
+        self.events = []
+
+    def say(self, message):
+        self.events.append(message)
+
+    def cancel_autoplay(self):
+        self.events.append('cancel autoplay')
+
+    def on_pause(self):
+        self.events.append('pause')
+
+    def set_status(self, *args):
+        pass
+
+player = SeekPlayer()
+player.on_seek(types.SimpleNamespace(x=325))
+check('seek: clicking selects an original MIDI timestamp without starting playback',
+      player.seek_frame == 90 and player.play is None and player.play_btn['text'] == '▶  PLAY FROM 0:32')
+check('seek: Pause is disabled and Stop is enabled for a queued jump',
+      player.pause_btn['state'] == 'disabled' and player.stop_btn['state'] == 'normal')
+player.pad_key('up')
+check('seek: D-pad up cannot start playback from a jump',
+      player.play is None and player.seek_frame == 90 and 'press Play' in player.events[-1] and 'pause' not in player.events)
+player.paused_at, player.pause_frame = 0, 900
+player.on_seek(types.SimpleNamespace(x=330))
+check('seek: clicking while paused replaces the resume point with a manual jump',
+      player.paused_at is None and player.pause_frame is None and player.seek_frame == 120)
+with patch.object(A, 'Playback') as playback, patch.object(A, 'save_state'):
+    player.on_play()
+    check('seek: pressing Play starts at the earlier note boundary with resume_chunks',
+          playback.call_args.args[0][0][0] == 60 and player.seek_frame is None)
+    player.on_seek(types.SimpleNamespace(x=600))
+    check('seek: clicking during playback only prompts for pause',
+          player.events[-1].startswith('Pause first') and player.seek_frame is None)
+player.play = None
+player.on_seek(types.SimpleNamespace(x=0))
+check('seek: clicking before Advanced Start at clamps to the first prepared frame', player.seek_frame == 0)
+player.on_seek(types.SimpleNamespace(x=610))
+check('seek: clicking the end selects the last source frame, not the tail padding', player.seek_frame == 1799)
+with patch.object(A, 'release_all'):
+    player.on_stop()
+check('seek: Stop clears the jump and restores the configured start',
+      player.seek_frame is None and player.time_lbl['text'] == '0:30 / 1:01' and player.play_btn['text'] == '▶  PLAY')
 
 print(f'\n{ok} passed, {fail} failed')
 sys.exit(1 if fail else 0)

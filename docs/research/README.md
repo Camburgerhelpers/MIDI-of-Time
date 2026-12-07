@@ -22,4 +22,4 @@ This research is published alongside the **MIDI of Time** application, so player
 
 **Superseding correction:** the **LEFT** analog stick bends the Ocarina pitch; the **RIGHT** stick controls the camera. A November 9 research snapshot said the right stick might change pitch. That is obsolete and retained only for historical traceability.
 
-**Scope:** currently the remake played through Fritchii, using the Classic one-handed layout on an Xbox-labelled 8BitDo Ultimate 2C. Do not assume the same map for all controllers, emulators, firmware, or game builds.
+**Historical test conditions:** The original experiments used Fritchii with the Classic one-handed layout on an Xbox-labelled 8BitDo Ultimate 2C. The archived measurements and tools retain that context. See the [Longshot engine guide](../HOW-IT-WORKS.md) for current findings and the [quick start](../../README.md#quick-start) for player setup.

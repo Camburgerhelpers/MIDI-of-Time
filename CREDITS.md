@@ -12,8 +12,8 @@
   - Early Ocarina research (9 November audio analysis)
   - Recovered historical community song sources
   - Assembled the research documentation in `docs/research/`
-- **Community song archivists and authors** credited individually in [docs/research/05-historical-sources.md](docs/research/05-historical-sources.md).
-- **The emulator projects** whose debug server makes this possible: Fritchii, and the Eden / Lichii projects it builds on.
+- **Community song archivists and authors** credited individually in [docs/research/05-historical-sources.md](https://github.com/Camburgerhelpers/MIDI-of-Time/blob/v0.2.1-alpha/docs/research/05-historical-sources.md).
+- **Longshot (Team MagicBean)** for the local control bridge.
 - The *Ocarina of Time* community, for keeping custom Ocarina music alive.
 
 *The Legend of Zelda* and *Ocarina of Time* are trademarks of Nintendo. This project is not affiliated with Nintendo.

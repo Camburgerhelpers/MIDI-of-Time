@@ -51,5 +51,5 @@ Still not located: the two November 9 analysis ZIPs and `OoT-Ocarina-Controller-
 - [ ] Check whether old N64 songs/derivative tab material may be linked rather than reproduced.
 - [ ] Label all charts supplied here **reconstructed**.
 - [ ] Test public documentation links locally; verify user-facing setup against actual release build.
-- [x] Confirm exact emulator fork/tag tested and keep compatibility claims conservative (see [COMPATIBILITY.md](../../COMPATIBILITY.md): only Fritchii v5.8.4 verified).
+- [x] Confirm exact emulator fork/tag tested and keep compatibility claims conservative (Fritchii v5.8.4 was the verified setup at the time of this study).
 - [ ] Obtain repository owner's approval before merging, releasing or changing project-level instructions.
