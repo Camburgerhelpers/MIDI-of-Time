@@ -4,7 +4,7 @@
   - Mapped the remake's Ocarina by hand: buttons, sharps and flats, stick bends, breath.
   - Tested the music on the real game.
 - **Development assistance:** Claude Opus (Anthropic)
-  - Debug-server integration
+  - Original Fritchii debug-server integration
   - Playback engine and Smart arranger
   - Desktop app and phone remote
   - Measurement and analysis

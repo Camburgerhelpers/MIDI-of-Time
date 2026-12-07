@@ -1,6 +1,6 @@
 # Longshot compatibility
 
-MIDI of Time targets **Longshot v4.0.0 on Windows x64**, with a **60 FPS game cap** and **control bridge protocol 1**.
+MIDI of Time v0.2.1-alpha targets **Longshot v4.0.0 on Windows x64**, with a **60 FPS game cap** and **control bridge protocol 1**. Longshot is the sole target for current and future releases.
 
 | Requirement | Setting |
 | --- | --- |

@@ -18,4 +18,9 @@
 - Load a MIDI with `--open-midi` without autoplay.
 - Publish a portable Windows x64 ZIP with the executable and runtime included.
 
-Earlier changelog entries are preserved in Git history.
+## Earlier Fritchii releases
+
+- [v0.1.1-alpha](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/tag/v0.1.1-alpha)
+- [v0.1.0-alpha](https://github.com/Camburgerhelpers/MIDI-of-Time/releases/tag/v0.1.0-alpha)
+
+See the [original Fritchii changelog](https://github.com/Camburgerhelpers/MIDI-of-Time/blob/v0.1.1-alpha/CHANGELOG.md) for the full entries and test conditions.
